@@ -12,7 +12,7 @@ Qué hace en cada corrida:
 Variables de entorno (en GitHub → Settings → Secrets and variables → Actions):
   HUBSPOT_TOKEN          token de la Private App de HubSpot (scope crm.objects.deals.read)
   SUPABASE_URL           https://xxxx.supabase.co
-  SUPABASE_SERVICE_KEY   service_role key de Supabase (¡secreta!)
+  SUPABASE_SERVICE_KEY   secret key de Supabase (sb_secret_... o la service_role vieja) — ¡secreta!
   PORTAL_URL             URL pública del portal (para el link de la invitación)
 """
 from __future__ import annotations
@@ -219,11 +219,11 @@ class Supabase:
     def __init__(self, url: str, service_key: str):
         self.url = url.rstrip("/")
         self.s = requests.Session()
-        self.s.headers.update({
-            "apikey": service_key,
-            "Authorization": f"Bearer {service_key}",
-            "Content-Type": "application/json",
-        })
+        self.s.headers.update({"apikey": service_key, "Content-Type": "application/json"})
+        # Las claves viejas (service_role, empiezan con "eyJ") son JWT y también van como Bearer.
+        # Las nuevas (sb_secret_...) no son JWT: alcanza con el header apikey.
+        if service_key.startswith("eyJ"):
+            self.s.headers["Authorization"] = f"Bearer {service_key}"
 
     def _r(self, method, path, **kw):
         r = self.s.request(method, self.url + path, timeout=60, **kw)
