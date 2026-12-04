@@ -164,6 +164,15 @@ do $$ begin
   end if;
 end $$;
 
+-- ---------- Permisos para usuarios logueados -------------------------
+-- Los proyectos nuevos de Supabase no dan acceso automático a las tablas.
+-- Lo damos solo a usuarios logueados; qué filas ve cada uno lo decide RLS (abajo).
+grant usage on schema public to authenticated;
+grant select, insert, update, delete on all tables in schema public to authenticated;
+grant usage, select on all sequences in schema public to authenticated;
+grant execute on function public.es_admin() to authenticated;
+grant execute on function public.mi_partner_id() to authenticated;
+
 -- ---------- Seguridad (Row Level Security) ----------------------------
 -- Cada partner ve SOLO lo suyo. Los admins ven y editan todo.
 -- El sync usa la service key y saltea RLS.
