@@ -1,0 +1,346 @@
+"""
+Sync del Portal de Partners.
+
+Qué hace en cada corrida:
+  1. Invita por mail a los partners nuevos (los que cargó un admin y todavía no tienen usuario).
+  2. Trae de HubSpot todos los deals con un código promo "partner".
+  3. Asigna cada deal a su partner según el código y actualiza la tabla `cuentas`.
+  4. Genera las 5 cuotas de premio de cada cuenta que pasó a cliente, cancela
+     las cuotas pendientes posteriores a una baja (función post_sync en la base).
+  5. Deja registrados los códigos que no son de ningún partner (para asignarlos desde el admin).
+
+Variables de entorno (en GitHub → Settings → Secrets and variables → Actions):
+  HUBSPOT_TOKEN          token de la Private App de HubSpot (scope crm.objects.deals.read)
+  SUPABASE_URL           https://xxxx.supabase.co
+  SUPABASE_SERVICE_KEY   service_role key de Supabase (¡secreta!)
+  PORTAL_URL             URL pública del portal (para el link de la invitación)
+"""
+from __future__ import annotations
+
+import os
+import re
+import sys
+import time
+from datetime import date, datetime, timezone
+
+import requests
+
+HUBSPOT = "https://api.hubapi.com"
+CANT_CUOTAS = 5
+
+DEAL_PROPS = [
+    "dealname", "codigo_promocional", "pipeline", "dealstage", "createdate",
+    "closedate", "pais_region", "account_id", "account_plan", "fecha_de_baja",
+    "abono_mensual____",
+]
+
+
+# ---------------------------------------------------------------------------
+# Lógica pura (testeable sin red)
+# ---------------------------------------------------------------------------
+
+def clave_codigo(codigo: str) -> str | None:
+    """Normaliza un código promo de partner a una clave única.
+
+    "PARTNER.GIUPPONE" / "partner-giuppone" / "FUDO.PARTNER-GIUPPONE" / "partner. giuppone"
+    → "giuppone". Devuelve None si no es un código de partner o no tiene nombre.
+    """
+    if not codigo:
+        return None
+    c = codigo.strip().lower()
+    m = re.search(r"partner(.*)$", c)
+    if not m:
+        return None
+    resto = re.sub(r"[^a-z0-9]", "", m.group(1))
+    return resto or None
+
+
+def claves_de_campo(valor: str | None) -> list[str]:
+    """Un deal puede tener varios códigos separados por ; o , ("planlitemx; partner.expertics")."""
+    if not valor:
+        return []
+    claves = []
+    for parte in re.split(r"[;,]", valor):
+        k = clave_codigo(parte)
+        if k and k not in claves:
+            claves.append(k)
+    return claves
+
+
+def estado_por_etapa(etiqueta_etapa: str | None, etapa_id: str | None) -> str:
+    e = (etiqueta_etapa or "").strip().lower()
+    if etapa_id == "closedwon" or "client" in e or "cierre ganado" in e:
+        return "cliente"
+    if "baja" in e:
+        return "baja"
+    if "perdid" in e or "cierre perdido" in e or etapa_id == "closedlost":
+        return "perdida"
+    return "en_proceso"
+
+
+def a_fecha(valor: str | None) -> str | None:
+    """HubSpot devuelve fechas ISO ('2026-12-01T18:22:20.506Z') o epoch ms."""
+    if not valor:
+        return None
+    try:
+        if valor.isdigit():
+            return datetime.fromtimestamp(int(valor) / 1000, tz=timezone.utc).date().isoformat()
+        return valor[:10]
+    except Exception:
+        return None
+
+
+def a_numero(valor: str | None) -> float | None:
+    if valor in (None, ""):
+        return None
+    try:
+        return float(str(valor).replace(",", "."))
+    except ValueError:
+        return None
+
+
+def sumar_meses(d: date, n: int) -> date:
+    m = d.month - 1 + n
+    return date(d.year + m // 12, m % 12 + 1, 1)
+
+
+def cuotas_de_premio(cuenta: dict) -> list[dict]:
+    """5 cuotas mensuales desde el mes en que la cuenta pasó a cliente."""
+    if cuenta["estado"] not in ("cliente", "baja") or not cuenta.get("fecha_alta"):
+        return []
+    alta = date.fromisoformat(cuenta["fecha_alta"])
+    return [
+        {
+            "cuenta_id": cuenta["hubspot_deal_id"],
+            "partner_id": cuenta["partner_id"],
+            "cuota": i + 1,
+            "periodo": sumar_meses(alta, i).isoformat(),
+            "monto": cuenta.get("abono_mensual"),
+            "estado": "pendiente",
+        }
+        for i in range(CANT_CUOTAS)
+    ]
+
+
+def armar_cuentas(deals: list[dict], partners: list[dict], etapas: dict) -> tuple[list[dict], dict]:
+    """Cruza deals con partners. Devuelve (cuentas, codigos_sin_partner)."""
+    partner_por_clave = {}
+    for p in partners:
+        for k in p.get("codigos") or []:
+            # Se acepta "giuppone" o el código completo "PARTNER.GIUPPONE".
+            kk = clave_codigo(k) or clave_codigo("partner" + k)
+            if kk:
+                partner_por_clave[kk] = p["id"]
+
+    cuentas, sin_partner = [], {}
+    for d in deals:
+        props = d.get("properties", {})
+        claves = claves_de_campo(props.get("codigo_promocional"))
+        partner_id = next((partner_por_clave[k] for k in claves if k in partner_por_clave), None)
+        if not partner_id:
+            for k in claves:
+                s = sin_partner.setdefault(k, {"codigo_key": k, "ejemplo": props.get("codigo_promocional"), "cantidad": 0})
+                s["cantidad"] += 1
+            continue
+        etapa_id = props.get("dealstage")
+        pipeline_id = props.get("pipeline")
+        pipe_label, etapa_label = etapas.get((pipeline_id, etapa_id), (pipeline_id, etapa_id))
+        estado = estado_por_etapa(etapa_label, etapa_id)
+        cuentas.append({
+            "hubspot_deal_id": str(d["id"]),
+            "partner_id": partner_id,
+            "nombre": (props.get("dealname") or "Sin nombre").strip(),
+            "pais": props.get("pais_region"),
+            "codigo": props.get("codigo_promocional"),
+            "pipeline": pipe_label,
+            "etapa": etapa_label,
+            "estado": estado,
+            "fecha_creacion": a_fecha(props.get("createdate")),
+            "fecha_alta": a_fecha(props.get("closedate")) if estado in ("cliente", "baja") else None,
+            "fecha_baja": a_fecha(props.get("fecha_de_baja")) if estado == "baja" else None,
+            "plan": props.get("account_plan"),
+            "fudo_account_id": props.get("account_id"),
+            "abono_mensual": a_numero(props.get("abono_mensual____")),
+        })
+    return cuentas, sin_partner
+
+
+# ---------------------------------------------------------------------------
+# Clientes HTTP
+# ---------------------------------------------------------------------------
+
+class HubSpot:
+    def __init__(self, token: str):
+        self.s = requests.Session()
+        self.s.headers.update({"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
+
+    def _req(self, method, path, **kw):
+        for intento in range(5):
+            r = self.s.request(method, HUBSPOT + path, timeout=60, **kw)
+            if r.status_code == 429 or r.status_code >= 500:
+                time.sleep(2 * (intento + 1))
+                continue
+            r.raise_for_status()
+            return r.json()
+        r.raise_for_status()
+
+    def etapas(self) -> dict:
+        data = self._req("GET", "/crm/v3/pipelines/deals")
+        out = {}
+        for p in data.get("results", []):
+            for st in p.get("stages", []):
+                out[(p["id"], st["id"])] = (p["label"], st["label"])
+        return out
+
+    def deals_partner(self) -> list[dict]:
+        """Todos los deals cuyo código promo contiene 'partner'.
+        Pagina por hs_object_id para no chocar con el tope de 10.000 del search."""
+        deals, ultimo_id = [], "0"
+        while True:
+            body = {
+                "filterGroups": [{"filters": [
+                    {"propertyName": "codigo_promocional", "operator": "CONTAINS_TOKEN", "value": "partner*"},
+                    {"propertyName": "hs_object_id", "operator": "GT", "value": ultimo_id},
+                ]}],
+                "sorts": [{"propertyName": "hs_object_id", "direction": "ASCENDING"}],
+                "properties": DEAL_PROPS,
+                "limit": 200,
+            }
+            data = self._req("POST", "/crm/v3/objects/deals/search", json=body)
+            res = data.get("results", [])
+            deals.extend(res)
+            if len(res) < 200:
+                return deals
+            ultimo_id = res[-1]["id"]
+            time.sleep(0.3)  # el search de HubSpot admite ~5 req/s
+
+
+class Supabase:
+    def __init__(self, url: str, service_key: str):
+        self.url = url.rstrip("/")
+        self.s = requests.Session()
+        self.s.headers.update({
+            "apikey": service_key,
+            "Authorization": f"Bearer {service_key}",
+            "Content-Type": "application/json",
+        })
+
+    def _r(self, method, path, **kw):
+        r = self.s.request(method, self.url + path, timeout=60, **kw)
+        if r.status_code >= 400:
+            raise RuntimeError(f"Supabase {method} {path} → {r.status_code}: {r.text[:500]}")
+        return r.json() if r.text else None
+
+    def select(self, tabla, query="select=*"):
+        return self._r("GET", f"/rest/v1/{tabla}?{query}")
+
+    def upsert(self, tabla, filas, on_conflict, ignorar_duplicados=False):
+        pref = "resolution=ignore-duplicates" if ignorar_duplicados else "resolution=merge-duplicates"
+        for i in range(0, len(filas), 500):
+            self._r("POST", f"/rest/v1/{tabla}?on_conflict={on_conflict}",
+                    json=filas[i:i + 500], headers={"Prefer": f"{pref},return=minimal"})
+
+    def update(self, tabla, filtro, cambios):
+        self._r("PATCH", f"/rest/v1/{tabla}?{filtro}", json=cambios, headers={"Prefer": "return=minimal"})
+
+    def delete(self, tabla, filtro):
+        self._r("DELETE", f"/rest/v1/{tabla}?{filtro}", headers={"Prefer": "return=minimal"})
+
+    def rpc(self, funcion, args):
+        return self._r("POST", f"/rest/v1/rpc/{funcion}", json=args)
+
+    def insert(self, tabla, filas):
+        self._r("POST", f"/rest/v1/{tabla}", json=filas, headers={"Prefer": "return=minimal"})
+
+    # --- Auth admin ---
+    def invitar(self, email, redirect_to):
+        r = self.s.post(f"{self.url}/auth/v1/invite", params={"redirect_to": redirect_to},
+                        json={"email": email}, timeout=60)
+        if r.status_code < 300:
+            return r.json()["id"]
+        if r.status_code == 422:  # ya existe: lo buscamos
+            return self.buscar_usuario(email)
+        raise RuntimeError(f"Invitación a {email} falló: {r.status_code} {r.text[:300]}")
+
+    def buscar_usuario(self, email):
+        pagina = 1
+        while True:
+            r = self._r("GET", f"/auth/v1/admin/users?page={pagina}&per_page=200")
+            usuarios = r.get("users", []) if isinstance(r, dict) else r
+            for u in usuarios:
+                if (u.get("email") or "").lower() == email.lower():
+                    return u["id"]
+            if len(usuarios) < 200:
+                return None
+            pagina += 1
+
+
+# ---------------------------------------------------------------------------
+# Corrida
+# ---------------------------------------------------------------------------
+
+def invitar_pendientes(sb: Supabase, portal_url: str) -> int:
+    pendientes = sb.select("partners", "select=id,email&user_id=is.null&activo=is.true")
+    n = 0
+    for p in pendientes:
+        uid = sb.invitar(p["email"], portal_url)
+        if uid:
+            sb.update("partners", f"id=eq.{p['id']}",
+                      {"user_id": uid, "invitado_en": datetime.now(timezone.utc).isoformat()})
+            n += 1
+            print(f"  invitado: {p['email']}")
+    return n
+
+
+def correr():
+    for var in ("HUBSPOT_TOKEN", "SUPABASE_URL", "SUPABASE_SERVICE_KEY", "PORTAL_URL"):
+        if not os.environ.get(var):
+            sys.exit(f"Falta la variable {var}")
+
+    hs = HubSpot(os.environ["HUBSPOT_TOKEN"])
+    sb = Supabase(os.environ["SUPABASE_URL"], os.environ["SUPABASE_SERVICE_KEY"])
+    invitaciones = 0
+    try:
+        print("1) Invitaciones")
+        invitaciones = invitar_pendientes(sb, os.environ["PORTAL_URL"])
+
+        print("2) HubSpot")
+        etapas = hs.etapas()
+        deals = hs.deals_partner()
+        print(f"  deals con código partner: {len(deals)}")
+
+        partners = sb.select("partners", "select=id,codigos")
+        cuentas, sin_partner = armar_cuentas(deals, partners, etapas)
+        print(f"  cuentas asignadas: {len(cuentas)} · códigos sin partner: {len(sin_partner)}")
+
+        if not deals:
+            raise RuntimeError("HubSpot no devolvió ningún deal: no toco nada por las dudas.")
+
+        print("3) Supabase")
+        corrida = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        for c in cuentas:
+            c["actualizado_en"] = corrida
+        sb.upsert("cuentas", cuentas, "hubspot_deal_id")
+        premios = [q for c in cuentas for q in cuotas_de_premio(c)]
+        sb.upsert("premios", premios, "cuenta_id,cuota", ignorar_duplicados=True)
+        # Cancela cuotas post-baja, limpia cuentas que dejaron de ser cliente
+        # y borra las que ya no vienen de HubSpot (si no tienen premios pagados).
+        sb.rpc("post_sync", {"p_corrida": corrida})
+
+        sb.delete("codigos_sin_partner", "codigo_key=neq.__nada__")
+        if sin_partner:
+            filas = [dict(v, actualizado_en=corrida) for v in sin_partner.values()]
+            sb.upsert("codigos_sin_partner", filas, "codigo_key")
+
+        sb.insert("sync_log", [{"ok": True, "cuentas": len(cuentas), "invitaciones": invitaciones,
+                                "detalle": f"{len(deals)} deals · {len(sin_partner)} códigos sin partner"}])
+        print("Listo ✔")
+    except Exception as e:  # dejamos registro del error y fallamos el job
+        try:
+            sb.insert("sync_log", [{"ok": False, "invitaciones": invitaciones, "detalle": str(e)[:1000]}])
+        finally:
+            raise
+
+
+if __name__ == "__main__":
+    correr()

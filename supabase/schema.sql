@@ -1,0 +1,244 @@
+-- =====================================================================
+-- Fudo Partners Portal — esquema de base de datos (Supabase / Postgres)
+-- Correr UNA vez en Supabase → SQL Editor → New query → pegar todo → Run.
+-- Se puede volver a correr sin romper nada (es idempotente).
+-- =====================================================================
+
+-- ---------- Tablas ----------------------------------------------------
+
+-- Administradores del portal (gente de Fudo).
+create table if not exists public.admins (
+  user_id    uuid primary key references auth.users(id) on delete cascade,
+  creado_en  timestamptz not null default now()
+);
+
+-- Partners. Los carga un admin desde el portal; el sync les manda la invitación.
+create table if not exists public.partners (
+  id            uuid primary key default gen_random_uuid(),
+  user_id       uuid unique references auth.users(id) on delete set null,
+  nombre        text not null,
+  email         text not null unique,
+  pais          text,
+  -- Claves de código promo (ver normalización en sync/sync_hubspot.py):
+  -- "PARTNER.GIUPPONE", "partner-giuppone" y "FUDO.PARTNER-GIUPPONE" → "giuppone"
+  codigos       text[] not null default '{}',
+  activo        boolean not null default true,
+  invitado_en   timestamptz,
+  creado_en     timestamptz not null default now()
+);
+
+-- Cuentas (deals de HubSpot) vinculadas a un partner por su código promo.
+create table if not exists public.cuentas (
+  hubspot_deal_id  text primary key,
+  partner_id       uuid not null references public.partners(id) on delete cascade,
+  nombre           text not null,
+  pais             text,
+  codigo           text,
+  pipeline         text,
+  etapa            text,
+  estado           text not null check (estado in ('en_proceso','cliente','baja','perdida')),
+  fecha_creacion   date,
+  fecha_alta       date,          -- cuando pasó a cliente (closedate)
+  fecha_baja       date,
+  plan             text,
+  fudo_account_id  text,
+  abono_mensual    numeric,
+  actualizado_en   timestamptz not null default now()
+);
+create index if not exists cuentas_partner_idx on public.cuentas(partner_id);
+
+-- Premios: 5 cuotas por cuenta que pasa a cliente. El sync las crea;
+-- un admin las marca como pagadas (y puede corregir el monto).
+create table if not exists public.premios (
+  id          bigint generated always as identity primary key,
+  cuenta_id   text not null references public.cuentas(hubspot_deal_id) on delete cascade,
+  partner_id  uuid not null references public.partners(id) on delete cascade,
+  cuota       smallint not null check (cuota between 1 and 5),
+  periodo     date not null,      -- primer día del mes de la cuota
+  monto       numeric,
+  estado      text not null default 'pendiente' check (estado in ('pendiente','pagado','cancelado')),
+  fecha_pago  date,
+  comentario  text,
+  unique (cuenta_id, cuota)
+);
+create index if not exists premios_partner_idx on public.premios(partner_id);
+
+-- Facturas que sube cada partner (PDF en Storage, bucket "facturas").
+create table if not exists public.facturas (
+  id                bigint generated always as identity primary key,
+  partner_id        uuid not null references public.partners(id) on delete cascade,
+  archivo_path      text not null,
+  numero            text,
+  fecha_emision     date,
+  importe           numeric,
+  estado            text not null default 'presentada' check (estado in ('presentada','pagada','rechazada')),
+  comprobante_path  text,          -- comprobante de transferencia que sube el admin
+  nota_admin        text,
+  creado_en         timestamptz not null default now()
+);
+create index if not exists facturas_partner_idx on public.facturas(partner_id);
+
+-- Códigos "partner" encontrados en HubSpot que no están asignados a nadie.
+create table if not exists public.codigos_sin_partner (
+  codigo_key      text primary key,
+  ejemplo         text,
+  cantidad        int not null default 0,
+  actualizado_en  timestamptz not null default now()
+);
+
+-- Registro de cada corrida del sync.
+create table if not exists public.sync_log (
+  id            bigint generated always as identity primary key,
+  ejecutado_en  timestamptz not null default now(),
+  ok            boolean not null,
+  cuentas       int,
+  invitaciones  int,
+  detalle       text
+);
+
+-- ---------- Helpers ---------------------------------------------------
+
+create or replace function public.es_admin() returns boolean
+language sql stable security definer set search_path = public as $$
+  select exists (select 1 from public.admins where user_id = auth.uid());
+$$;
+
+create or replace function public.mi_partner_id() returns uuid
+language sql stable security definer set search_path = public as $$
+  select id from public.partners where user_id = auth.uid() and activo;
+$$;
+
+-- El partner no puede tocar estado/comprobante/nota de su factura.
+create or replace function public.facturas_defaults() returns trigger
+language plpgsql security definer set search_path = public as $$
+begin
+  if not public.es_admin() then
+    new.partner_id := public.mi_partner_id();
+    new.estado := 'presentada';
+    new.comprobante_path := null;
+    new.nota_admin := null;
+  end if;
+  return new;
+end $$;
+drop trigger if exists facturas_defaults_trg on public.facturas;
+create trigger facturas_defaults_trg before insert on public.facturas
+  for each row execute function public.facturas_defaults();
+
+-- Si una cuenta cambia de partner, sus premios no pagados la siguen.
+create or replace function public.cuentas_cambio_partner() returns trigger
+language plpgsql security definer set search_path = public as $$
+begin
+  update public.premios set partner_id = new.partner_id
+   where cuenta_id = new.hubspot_deal_id and estado <> 'pagado';
+  return new;
+end $$;
+drop trigger if exists cuentas_cambio_partner_trg on public.cuentas;
+create trigger cuentas_cambio_partner_trg after update of partner_id on public.cuentas
+  for each row when (old.partner_id is distinct from new.partner_id)
+  execute function public.cuentas_cambio_partner();
+
+-- Limpieza que corre el sync después de actualizar cuentas y premios.
+create or replace function public.post_sync(p_corrida timestamptz) returns void
+language plpgsql security definer set search_path = public as $$
+begin
+  -- Cuotas pendientes posteriores a la baja → canceladas.
+  update public.premios pr set estado = 'cancelado', comentario = 'Cancelada por baja de la cuenta'
+    from public.cuentas c
+   where c.hubspot_deal_id = pr.cuenta_id and c.estado = 'baja'
+     and c.fecha_baja is not null and pr.estado = 'pendiente'
+     and pr.periodo > date_trunc('month', c.fecha_baja)::date;
+  -- Cuentas que volvieron a "en proceso" o "perdida": se borran sus cuotas no pagadas.
+  delete from public.premios pr using public.cuentas c
+   where c.hubspot_deal_id = pr.cuenta_id and c.estado in ('en_proceso','perdida')
+     and pr.estado <> 'pagado';
+  -- Cuentas que ya no vinieron de HubSpot: se borran, salvo que tengan premios pagados.
+  delete from public.cuentas c
+   where c.actualizado_en < p_corrida
+     and not exists (select 1 from public.premios pr
+                      where pr.cuenta_id = c.hubspot_deal_id and pr.estado = 'pagado');
+end $$;
+revoke all on function public.post_sync(timestamptz) from public, anon, authenticated;
+do $$ begin
+  if exists (select 1 from pg_roles where rolname = 'service_role') then
+    grant execute on function public.post_sync(timestamptz) to service_role;
+  end if;
+end $$;
+
+-- ---------- Seguridad (Row Level Security) ----------------------------
+-- Cada partner ve SOLO lo suyo. Los admins ven y editan todo.
+-- El sync usa la service key y saltea RLS.
+
+alter table public.admins              enable row level security;
+alter table public.partners            enable row level security;
+alter table public.cuentas             enable row level security;
+alter table public.premios             enable row level security;
+alter table public.facturas            enable row level security;
+alter table public.codigos_sin_partner enable row level security;
+alter table public.sync_log            enable row level security;
+
+drop policy if exists admins_select on public.admins;
+create policy admins_select on public.admins for select to authenticated
+  using (user_id = auth.uid() or public.es_admin());
+
+drop policy if exists partners_select on public.partners;
+create policy partners_select on public.partners for select to authenticated
+  using (id = public.mi_partner_id() or public.es_admin());
+drop policy if exists partners_admin on public.partners;
+create policy partners_admin on public.partners for all to authenticated
+  using (public.es_admin()) with check (public.es_admin());
+
+drop policy if exists cuentas_select on public.cuentas;
+create policy cuentas_select on public.cuentas for select to authenticated
+  using (partner_id = public.mi_partner_id() or public.es_admin());
+
+drop policy if exists premios_select on public.premios;
+create policy premios_select on public.premios for select to authenticated
+  using (partner_id = public.mi_partner_id() or public.es_admin());
+drop policy if exists premios_admin on public.premios;
+create policy premios_admin on public.premios for update to authenticated
+  using (public.es_admin()) with check (public.es_admin());
+
+drop policy if exists facturas_select on public.facturas;
+create policy facturas_select on public.facturas for select to authenticated
+  using (partner_id = public.mi_partner_id() or public.es_admin());
+drop policy if exists facturas_insert on public.facturas;
+create policy facturas_insert on public.facturas for insert to authenticated
+  with check (public.es_admin() or public.mi_partner_id() is not null);
+drop policy if exists facturas_admin_upd on public.facturas;
+create policy facturas_admin_upd on public.facturas for update to authenticated
+  using (public.es_admin()) with check (public.es_admin());
+drop policy if exists facturas_admin_del on public.facturas;
+create policy facturas_admin_del on public.facturas for delete to authenticated
+  using (public.es_admin());
+
+drop policy if exists codigos_admin on public.codigos_sin_partner;
+create policy codigos_admin on public.codigos_sin_partner for select to authenticated
+  using (public.es_admin());
+
+drop policy if exists sync_log_admin on public.sync_log;
+create policy sync_log_admin on public.sync_log for select to authenticated
+  using (public.es_admin());
+
+-- ---------- Storage: bucket privado "facturas" ------------------------
+-- Ruta de cada archivo: <partner_id>/<archivo>.pdf
+-- Comprobantes del admin:  <partner_id>/comprobantes/<archivo>.pdf
+
+insert into storage.buckets (id, name, public)
+values ('facturas', 'facturas', false)
+on conflict (id) do nothing;
+
+drop policy if exists facturas_files_select on storage.objects;
+create policy facturas_files_select on storage.objects for select to authenticated
+  using (bucket_id = 'facturas' and (
+    public.es_admin() or (storage.foldername(name))[1] = public.mi_partner_id()::text));
+
+drop policy if exists facturas_files_insert on storage.objects;
+create policy facturas_files_insert on storage.objects for insert to authenticated
+  with check (bucket_id = 'facturas' and (
+    public.es_admin() or (
+      (storage.foldername(name))[1] = public.mi_partner_id()::text
+      and coalesce((storage.foldername(name))[2], '') <> 'comprobantes')));
+
+drop policy if exists facturas_files_admin on storage.objects;
+create policy facturas_files_admin on storage.objects for delete to authenticated
+  using (bucket_id = 'facturas' and public.es_admin());

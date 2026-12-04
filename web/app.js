@@ -1,0 +1,690 @@
+/* Fudo Partners — portal de partners (vanilla JS + Supabase) */
+(() => {
+  "use strict";
+
+  const CFG = window.PORTAL_CONFIG || {};
+  const HASH_INICIAL = location.hash || "";
+  const FLUJO_PASSWORD = /type=(invite|recovery)/.test(HASH_INICIAL);
+  const ES_INVITACION = /type=invite/.test(HASH_INICIAL);
+  const app = document.getElementById("app");
+
+  if (!window.supabase || !CFG.SUPABASE_URL || CFG.SUPABASE_URL.includes("TU-PROYECTO")) {
+    app.replaceChildren(el("div", { class: "center-screen" },
+      el("div", { class: "auth-card" },
+        el("h1", { text: "Falta configurar el portal" }),
+        el("p", { class: "sub", text: "Completá SUPABASE_URL y SUPABASE_ANON_KEY en web/config.js." }))));
+    return;
+  }
+
+  const sb = window.supabase.createClient(CFG.SUPABASE_URL, CFG.SUPABASE_ANON_KEY, {
+    auth: { persistSession: true, detectSessionInUrl: true, flowType: "implicit" },
+  });
+
+  // ===================================================================
+  // Helpers
+  // ===================================================================
+  function el(tag, props, ...kids) {
+    const n = document.createElement(tag);
+    for (const [k, v] of Object.entries(props || {})) {
+      if (v == null || v === false) continue;
+      if (k === "class") n.className = v;
+      else if (k === "text") n.textContent = v;
+      else if (k.startsWith("on") && typeof v === "function") n.addEventListener(k.slice(2), v);
+      else if (k === "value") n.value = v;
+      else n.setAttribute(k, v === true ? "" : v);
+    }
+    for (const c of kids.flat(Infinity)) {
+      if (c == null || c === false) continue;
+      n.append(c instanceof Node ? c : document.createTextNode(String(c)));
+    }
+    return n;
+  }
+
+  const MESES = ["ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct", "nov", "dic"];
+  const fecha = (d) => { if (!d) return "—"; const [y, m, dd] = String(d).slice(0, 10).split("-"); return `${dd}/${m}/${y}`; };
+  const mes = (d) => { if (!d) return "—"; const [y, m] = String(d).split("-"); return `${MESES[+m - 1]} ${y}`; };
+  const fmtNum = new Intl.NumberFormat("es-AR", { maximumFractionDigits: 0 });
+  const plata = (n) => (n == null || n === "" ? "—" : "$ " + fmtNum.format(+n));
+  const FMT_FECHA_HORA = { timeZone: "America/Argentina/Buenos_Aires", dateStyle: "short", timeStyle: "short", hourCycle: "h23" };
+  const hoyISO = () => new Date().toLocaleDateString("en-CA", { timeZone: "America/Argentina/Buenos_Aires" });
+  const mesActual = () => hoyISO().slice(0, 7) + "-01";
+  const pl = (n, uno, varios) => `${fmtNum.format(n)} ${n === 1 ? uno : varios}`;
+  const norm = (s) => (s || "").toString().normalize("NFD").replace(/[̀-ͯ]/g, "").toLowerCase();
+
+  // Misma normalización que el sync: "PARTNER.GIUPPONE" / "fudo.partner-giuppone" / "giuppone" → "giuppone"
+  function claveCodigo(c) {
+    c = (c || "").trim().toLowerCase();
+    const m = c.match(/partner(.*)$/);
+    const r = (m ? m[1] : c).replace(/[^a-z0-9]/g, "");
+    return r || null;
+  }
+
+  function toast(msg, ms = 2800) {
+    const t = document.getElementById("toast");
+    t.textContent = msg; t.classList.add("show");
+    clearTimeout(toast._t); toast._t = setTimeout(() => t.classList.remove("show"), ms);
+  }
+
+  async function traerTodo(query) {
+    // Supabase devuelve hasta 1000 filas por pedido: paginamos.
+    const out = []; const paso = 1000;
+    for (let desde = 0; ; desde += paso) {
+      const { data, error } = await query().range(desde, desde + paso - 1);
+      if (error) throw error;
+      out.push(...data);
+      if (data.length < paso) return out;
+    }
+  }
+
+  const ESTADO_CUENTA = {
+    cliente: ["Cliente", "b-verde"], en_proceso: ["En proceso", "b-azul"],
+    baja: ["Baja", "b-gris"], perdida: ["Perdida", "b-rojo"],
+  };
+  const badgeCuenta = (e) => { const [t, c] = ESTADO_CUENTA[e] || [e, "b-gris"]; return el("span", { class: "badge " + c, text: t }); };
+
+  function estadoPremio(p) {
+    if (p.estado === "pagado") return "pagado";
+    if (p.estado === "cancelado") return "cancelado";
+    return p.periodo <= mesActual() ? "a_cobrar" : "proximo";
+  }
+  const ESTADO_PREMIO = {
+    pagado: ["Pagado", "b-verde"], a_cobrar: ["A cobrar", "b-ambar"],
+    proximo: ["Próximo", "b-azul"], cancelado: ["Cancelado", "b-gris"],
+  };
+  const badgePremio = (p) => { const [t, c] = ESTADO_PREMIO[estadoPremio(p)]; return el("span", { class: "badge " + c, text: t }); };
+
+  const ESTADO_FACTURA = { presentada: ["Presentada", "b-azul"], pagada: ["Pagada", "b-verde"], rechazada: ["Rechazada", "b-rojo"] };
+  const badgeFactura = (e) => { const [t, c] = ESTADO_FACTURA[e] || [e, "b-gris"]; return el("span", { class: "badge " + c, text: t }); };
+
+  async function abrirArchivo(path) {
+    const w = window.open("", "_blank");
+    const { data, error } = await sb.storage.from("facturas").createSignedUrl(path, 300);
+    if (error || !data) { if (w) w.close(); return toast("No se pudo abrir el archivo"); }
+    if (w) w.location = data.signedUrl; else location.href = data.signedUrl;
+  }
+
+  const slugArchivo = (n) => norm(n).replace(/[^a-z0-9.\-_]/g, "-").replace(/-+/g, "-").slice(-80);
+
+  function validarArchivo(f) {
+    if (!f) return "Elegí un archivo.";
+    if (f.size > 10 * 1024 * 1024) return "El archivo supera los 10 MB.";
+    if (!/^(application\/pdf|image\/(png|jpeg))$/.test(f.type)) return "Subí un PDF, JPG o PNG.";
+    return null;
+  }
+
+  function tabla(cols, filas, vacio) {
+    if (!filas.length) return el("div", { class: "empty", text: vacio });
+    return el("div", { class: "table-wrap" }, el("table", {},
+      el("thead", {}, el("tr", {}, cols.map((c) => el("th", { class: c.r ? "r" : null, text: c.t })))),
+      el("tbody", {}, filas)));
+  }
+
+  function tabs(defs, activa, onCambio) {
+    return el("div", { class: "tabs", role: "tablist" }, defs.map((d) =>
+      el("button", { class: "tab", role: "tab", "aria-selected": String(d.id === activa), onclick: () => onCambio(d.id) },
+        d.t, d.n != null ? el("span", { class: "count", text: d.n }) : null)));
+  }
+
+  function kpi(lbl, val, hint) {
+    return el("div", { class: "kpi" }, el("div", { class: "lbl", text: lbl }),
+      el("div", { class: "val num", text: val }), hint ? el("div", { class: "hint", text: hint }) : null);
+  }
+
+  function topbar(subtitulo, email) {
+    return el("header", { class: "topbar" }, el("div", { class: "topbar-in" },
+      el("div", { class: "logo", text: "F" }),
+      el("div", { class: "brand" }, "Fudo Partners", subtitulo ? el("small", { text: subtitulo }) : null),
+      el("div", { class: "spacer" }),
+      el("div", { class: "who" }, el("span", { class: "email", text: email })),
+      el("button", { class: "btn btn-sm", onclick: async () => { await sb.auth.signOut(); vistaLogin(); } }, "Salir")));
+  }
+
+  function dialogo(titulo, cuerpo, botones) {
+    const d = el("dialog", {},
+      el("div", { class: "d-head", text: titulo }),
+      el("div", { class: "d-body" }, cuerpo),
+      el("div", { class: "d-foot" }, botones));
+    d.addEventListener("close", () => d.remove());
+    document.body.append(d); d.showModal();
+    return d;
+  }
+
+  const pantallaCarga = () => app.replaceChildren(el("div", { class: "center-screen" }, el("div", { class: "spinner" })));
+
+  // ===================================================================
+  // Login, recupero y contraseña nueva
+  // ===================================================================
+  function tarjetaAuth(titulo, sub, ...contenido) {
+    app.replaceChildren(el("main", { class: "center-screen" }, el("div", { class: "auth-card" },
+      el("div", { class: "logo", text: "F" }), el("h1", { text: titulo }), el("p", { class: "sub", text: sub }), contenido)));
+  }
+
+  function vistaLogin(aviso) {
+    const msg = el("div");
+    if (aviso) msg.replaceChildren(el("div", { class: "msg msg-ok", text: aviso }));
+    const email = el("input", { class: "input", type: "email", id: "email", autocomplete: "email", required: true, placeholder: "tu@email.com" });
+    const pass = el("input", { class: "input", type: "password", id: "pass", autocomplete: "current-password", required: true });
+    const btn = el("button", { class: "btn btn-primary btn-block", type: "submit" }, "Ingresar");
+    const form = el("form", {
+      onsubmit: async (e) => {
+        e.preventDefault(); btn.disabled = true; msg.replaceChildren();
+        const { data, error } = await sb.auth.signInWithPassword({ email: email.value.trim(), password: pass.value });
+        btn.disabled = false;
+        if (error) return msg.replaceChildren(el("div", { class: "msg msg-error", text: "Email o contraseña incorrectos." }));
+        vistaInicio(data.session);
+      },
+    },
+      msg,
+      el("div", { class: "field" }, el("label", { for: "email", text: "Email" }), email),
+      el("div", { class: "field" }, el("label", { for: "pass", text: "Contraseña" }), pass),
+      btn);
+    tarjetaAuth("Portal de Partners", "Ingresá para ver tus cuentas y premios", form,
+      el("div", { class: "auth-foot" }, el("button", { class: "btn-link", type: "button", onclick: vistaOlvide }, "¿Olvidaste tu contraseña?")));
+    email.focus();
+  }
+
+  function vistaOlvide() {
+    const msg = el("div");
+    const email = el("input", { class: "input", type: "email", id: "email", required: true, placeholder: "tu@email.com" });
+    const btn = el("button", { class: "btn btn-primary btn-block", type: "submit" }, "Enviarme el link");
+    tarjetaAuth("Recuperar contraseña", "Te mandamos un link para elegir una nueva",
+      el("form", {
+        onsubmit: async (e) => {
+          e.preventDefault(); btn.disabled = true;
+          await sb.auth.resetPasswordForEmail(email.value.trim(), { redirectTo: location.origin + location.pathname });
+          btn.disabled = false;
+          // Mismo mensaje exista o no la cuenta, para no revelar qué mails están registrados.
+          msg.replaceChildren(el("div", { class: "msg msg-ok", text: "Si el mail está registrado, te llega un link en unos minutos. Revisá también spam." }));
+        },
+      }, msg, el("div", { class: "field" }, el("label", { for: "email", text: "Email" }), email), btn),
+      el("div", { class: "auth-foot" }, el("button", { class: "btn-link", type: "button", onclick: () => vistaLogin() }, "Volver al login")));
+  }
+
+  function vistaNuevaPassword(esInvitacion) {
+    const msg = el("div");
+    const p1 = el("input", { class: "input", type: "password", id: "p1", autocomplete: "new-password", required: true, minlength: "8" });
+    const p2 = el("input", { class: "input", type: "password", id: "p2", autocomplete: "new-password", required: true, minlength: "8" });
+    const btn = el("button", { class: "btn btn-primary btn-block", type: "submit" }, esInvitacion ? "Crear contraseña y entrar" : "Guardar contraseña");
+    tarjetaAuth(esInvitacion ? "¡Bienvenido/a!" : "Nueva contraseña",
+      esInvitacion ? "Elegí una contraseña para tu cuenta de partner" : "Elegí tu nueva contraseña",
+      el("form", {
+        onsubmit: async (e) => {
+          e.preventDefault(); msg.replaceChildren();
+          if (p1.value.length < 8) return msg.replaceChildren(el("div", { class: "msg msg-error", text: "Usá al menos 8 caracteres." }));
+          if (p1.value !== p2.value) return msg.replaceChildren(el("div", { class: "msg msg-error", text: "Las contraseñas no coinciden." }));
+          btn.disabled = true;
+          const { error } = await sb.auth.updateUser({ password: p1.value });
+          btn.disabled = false;
+          if (error) return msg.replaceChildren(el("div", { class: "msg msg-error", text: "No se pudo guardar. El link puede haber vencido: pedí uno nuevo." }));
+          history.replaceState(null, "", location.pathname);
+          const { data } = await sb.auth.getSession();
+          toast("Contraseña guardada");
+          vistaInicio(data.session);
+        },
+      }, msg,
+        el("div", { class: "field" }, el("label", { for: "p1", text: "Contraseña (mínimo 8 caracteres)" }), p1),
+        el("div", { class: "field" }, el("label", { for: "p2", text: "Repetila" }), p2), btn));
+    p1.focus();
+  }
+
+  async function vistaInicio(session) {
+    if (!session) return vistaLogin();
+    pantallaCarga();
+    const [adm, par] = await Promise.all([
+      sb.rpc("es_admin"),
+      sb.from("partners").select("*").eq("user_id", session.user.id).maybeSingle(),
+    ]);
+    if (adm.data === true) return vistaAdmin(session);
+    if (par.data) return vistaPartner(session, par.data);
+    tarjetaAuth("Tu usuario no tiene acceso", "Escribinos a " + (CFG.CONTACTO_EMAIL || "tu contacto en Fudo") + " para habilitarlo.",
+      el("button", { class: "btn btn-block", onclick: async () => { await sb.auth.signOut(); vistaLogin(); } }, "Salir"));
+  }
+
+  // ===================================================================
+  // Vista PARTNER
+  // ===================================================================
+  async function vistaPartner(session, partner) {
+    pantallaCarga();
+    let cuentas, premios, facturas;
+    try {
+      [cuentas, premios, facturas] = await Promise.all([
+        traerTodo(() => sb.from("cuentas").select("*").order("fecha_creacion", { ascending: false })),
+        traerTodo(() => sb.from("premios").select("*, cuentas(nombre)").order("periodo", { ascending: true })),
+        traerTodo(() => sb.from("facturas").select("*").order("creado_en", { ascending: false })),
+      ]);
+    } catch (e) { console.error(e); return toast("No se pudieron cargar tus datos. Probá recargar la página."); }
+
+    const st = { tab: "cuentas", filtroCuenta: "todas", busqueda: "", filtroPremio: "todos" };
+
+    // Códigos reales que usan sus clientes (el más frecuente primero)
+    const freq = {};
+    cuentas.forEach((c) => { const k = (c.codigo || "").toUpperCase().trim(); if (k) freq[k] = (freq[k] || 0) + 1; });
+    let codigos = Object.entries(freq).sort((a, b) => b[1] - a[1]).map(([k]) => k).slice(0, 3);
+    if (!codigos.length) codigos = (partner.codigos || []).map((k) => "PARTNER." + k.toUpperCase());
+
+    const suma = (arr) => arr.reduce((s, p) => s + (+p.monto || 0), 0);
+    const pagados = premios.filter((p) => estadoPremio(p) === "pagado");
+    const aCobrar = premios.filter((p) => estadoPremio(p) === "a_cobrar");
+    const proximos = premios.filter((p) => estadoPremio(p) === "proximo");
+    const clientes = cuentas.filter((c) => c.estado === "cliente");
+    const montosFaltantes = premios.some((p) => p.estado !== "cancelado" && p.monto == null);
+
+    const contenido = el("div");
+    function pintar() {
+      contenido.replaceChildren(
+        tabs([
+          { id: "cuentas", t: "Mis cuentas", n: cuentas.length },
+          { id: "premios", t: "Premios", n: premios.filter((p) => p.estado !== "cancelado").length },
+          { id: "facturas", t: "Facturas", n: facturas.length },
+        ], st.tab, (t) => { st.tab = t; pintar(); }),
+        st.tab === "cuentas" ? panelCuentas() : st.tab === "premios" ? panelPremios() : panelFacturas());
+    }
+
+    function panelCuentas() {
+      const q = norm(st.busqueda);
+      const filas = cuentas
+        .filter((c) => st.filtroCuenta === "todas" || c.estado === st.filtroCuenta)
+        .filter((c) => !q || norm(c.nombre).includes(q))
+        .map((c) => el("tr", {},
+          el("td", {}, el("div", { text: c.nombre }), c.fudo_account_id ? el("div", { class: "muted", text: "ID " + c.fudo_account_id }) : null),
+          el("td", {}, badgeCuenta(c.estado)),
+          el("td", { class: "num", text: fecha(c.fecha_creacion) }),
+          el("td", { class: "num", text: fecha(c.fecha_alta) }),
+          el("td", { text: c.plan || "—" }),
+          el("td", { text: c.pais || "—" })));
+      const busq = el("input", { class: "input", type: "search", placeholder: "Buscar cuenta…", value: st.busqueda, "aria-label": "Buscar cuenta",
+        oninput: (e) => { st.busqueda = e.target.value; const pos = e.target.selectionStart; pintar(); const n = contenido.querySelector('input[type="search"]'); n.focus(); n.setSelectionRange(pos, pos); } });
+      const sel = el("select", { class: "input", "aria-label": "Filtrar por estado", onchange: (e) => { st.filtroCuenta = e.target.value; pintar(); } },
+        [["todas", "Todos los estados"], ["cliente", "Clientes"], ["en_proceso", "En proceso"], ["baja", "Bajas"], ["perdida", "Perdidas"]]
+          .map(([v, t]) => el("option", { value: v, selected: st.filtroCuenta === v, text: t })));
+      return el("section", { class: "panel" },
+        el("div", { class: "panel-head" }, el("h3", { text: "Cuentas con tu código" }), el("div", { class: "spacer" }), sel, busq),
+        tabla([{ t: "Cuenta" }, { t: "Estado" }, { t: "Creada" }, { t: "Cliente desde" }, { t: "Plan" }, { t: "País" }],
+          filas, cuentas.length ? "No hay cuentas con ese filtro." : "Todavía no hay cuentas con tu código. Cuando un negocio se registre con él, va a aparecer acá."));
+    }
+
+    function panelPremios() {
+      const lista = premios.filter((p) => st.filtroPremio === "todos" ? p.estado !== "cancelado" : estadoPremio(p) === st.filtroPremio);
+      const porCuenta = new Map();
+      lista.forEach((p) => { if (!porCuenta.has(p.cuenta_id)) porCuenta.set(p.cuenta_id, []); porCuenta.get(p.cuenta_id).push(p); });
+      const filas = [];
+      for (const [, ps] of porCuenta) {
+        filas.push(el("tr", { class: "group-row" }, el("td", { colspan: "5", text: ps[0].cuentas?.nombre || "Cuenta" })));
+        ps.forEach((p) => filas.push(el("tr", {},
+          el("td", { class: "muted", text: `Cuota ${p.cuota} de 5` }),
+          el("td", { text: mes(p.periodo) }),
+          el("td", { class: "r num", text: plata(p.monto) }),
+          el("td", {}, badgePremio(p)),
+          el("td", { class: "num", text: p.fecha_pago ? "Pagado el " + fecha(p.fecha_pago) : "" }))));
+      }
+      const sel = el("select", { class: "input", "aria-label": "Filtrar premios", onchange: (e) => { st.filtroPremio = e.target.value; pintar(); } },
+        [["todos", "Todos"], ["a_cobrar", "A cobrar"], ["proximo", "Próximos"], ["pagado", "Pagados"], ["cancelado", "Cancelados"]]
+          .map(([v, t]) => el("option", { value: v, selected: st.filtroPremio === v, text: t })));
+      return el("section", { class: "panel" },
+        el("div", { class: "panel-head" }, el("h3", { text: "Premios por cuenta" }), el("div", { class: "spacer" }), sel),
+        tabla([{ t: "Cuota" }, { t: "Mes" }, { t: "Monto", r: true }, { t: "Estado" }, { t: "" }], filas,
+          "No hay premios para mostrar. Cada cuenta que pasa a cliente con tu código suma 5 cuotas de premio."),
+        el("div", { class: "totales" },
+          el("span", {}, "Cobrado: ", el("b", { text: plata(suma(pagados)) })),
+          el("span", {}, "A cobrar: ", el("b", { text: plata(suma(aCobrar)) })),
+          el("span", {}, "Próximos: ", el("b", { text: plata(suma(proximos)) }))),
+        el("div", { class: "panel-body" }, el("p", { class: "help", style: "margin:0",
+          text: "“A cobrar” son cuotas ya devengadas: para cobrarlas, subí tu factura en la pestaña Facturas. Si una cuenta se da de baja, las cuotas posteriores se cancelan." +
+            (montosFaltantes ? " Los montos en “—” todavía están a definir." : "") })));
+    }
+
+    function panelFacturas() {
+      const msg = el("div");
+      const archivo = el("input", { class: "input", type: "file", id: "f-arch", accept: "application/pdf,image/png,image/jpeg", required: true });
+      const numero = el("input", { class: "input", id: "f-num", placeholder: "Ej: 0001-00000123" });
+      const fEmision = el("input", { class: "input", type: "date", id: "f-fecha", value: hoyISO() });
+      const importe = el("input", { class: "input", type: "number", id: "f-imp", min: "0", step: "0.01", placeholder: "0" });
+      const btn = el("button", { class: "btn btn-primary", type: "submit" }, "Subir factura");
+      const form = el("form", {
+        onsubmit: async (e) => {
+          e.preventDefault(); msg.replaceChildren();
+          const f = archivo.files[0]; const err = validarArchivo(f);
+          if (err) return msg.replaceChildren(el("div", { class: "msg msg-error", text: err }));
+          btn.disabled = true; btn.textContent = "Subiendo…";
+          const path = `${partner.id}/${Date.now()}-${slugArchivo(f.name)}`;
+          const up = await sb.storage.from("facturas").upload(path, f, { contentType: f.type, upsert: false });
+          if (up.error) { btn.disabled = false; btn.textContent = "Subir factura"; return msg.replaceChildren(el("div", { class: "msg msg-error", text: "No se pudo subir el archivo." })); }
+          const { data, error } = await sb.from("facturas").insert({
+            partner_id: partner.id, archivo_path: path, numero: numero.value.trim() || null,
+            fecha_emision: fEmision.value || null, importe: importe.value ? +importe.value : null,
+          }).select().single();
+          btn.disabled = false; btn.textContent = "Subir factura";
+          if (error) return msg.replaceChildren(el("div", { class: "msg msg-error", text: "No se pudo registrar la factura." }));
+          facturas.unshift(data); toast("Factura enviada ✔"); pintar();
+        },
+      }, msg, el("div", { class: "form-grid" },
+        el("div", { class: "field full" }, el("label", { for: "f-arch", text: "Archivo (PDF, JPG o PNG, hasta 10 MB)" }), archivo),
+        el("div", { class: "field" }, el("label", { for: "f-num", text: "Número" }), numero),
+        el("div", { class: "field" }, el("label", { for: "f-fecha", text: "Fecha de emisión" }), fEmision),
+        el("div", { class: "field" }, el("label", { for: "f-imp", text: "Importe" }), importe),
+        el("div", { class: "field" }, btn)),
+        el("p", { class: "help", text: "Facturá el total de las cuotas “A cobrar”. Fudo la revisa y te sube el comprobante de transferencia acá mismo." }));
+
+      const filas = facturas.map((f) => el("tr", {},
+        el("td", { class: "num", text: fecha(f.creado_en) }),
+        el("td", { text: f.numero || "—" }),
+        el("td", { class: "num", text: fecha(f.fecha_emision) }),
+        el("td", { class: "r num", text: plata(f.importe) }),
+        el("td", {}, badgeFactura(f.estado), f.nota_admin ? el("div", { class: "muted", text: f.nota_admin }) : null),
+        el("td", {}, el("div", { class: "actions" },
+          el("button", { class: "btn btn-sm", onclick: () => abrirArchivo(f.archivo_path) }, "Ver factura"),
+          f.comprobante_path ? el("button", { class: "btn btn-sm", onclick: () => abrirArchivo(f.comprobante_path) }, "Comprobante") : null))));
+
+      return el("div", {},
+        el("section", { class: "panel" }, el("div", { class: "panel-head" }, el("h3", { text: "Subir una factura" })), el("div", { class: "panel-body" }, form)),
+        el("section", { class: "panel" }, el("div", { class: "panel-head" }, el("h3", { text: "Tus facturas" })),
+          tabla([{ t: "Subida" }, { t: "Número" }, { t: "Emisión" }, { t: "Importe", r: true }, { t: "Estado" }, { t: "" }], filas, "Todavía no subiste facturas.")));
+    }
+
+    app.replaceChildren(
+      topbar(null, session.user.email),
+      el("main", { class: "wrap" },
+        el("div", { class: "hello" },
+          el("h2", { text: `Hola, ${partner.nombre.split(" ")[0]}` }),
+          el("p", {}, codigos.length > 1 ? "Tus códigos: " : "Tu código: ", codigos.map((c) => el("span", { class: "code-pill", text: c })))),
+        el("div", { class: "kpis" },
+          kpi("Cuentas con tu código", fmtNum.format(cuentas.length), `${fmtNum.format(cuentas.filter((c) => c.estado === "en_proceso").length)} en proceso`),
+          kpi("Clientes activos", fmtNum.format(clientes.length), pl(cuentas.filter((c) => c.estado === "baja").length, "baja", "bajas")),
+          kpi("Premios cobrados", plata(suma(pagados)), pl(pagados.length, "cuota", "cuotas")),
+          kpi("A cobrar", plata(suma(aCobrar)), `${pl(aCobrar.length, "cuota", "cuotas")} · ${pl(proximos.length, "próxima", "próximas")}`)),
+        contenido));
+    pintar();
+  }
+
+  // ===================================================================
+  // Vista ADMIN
+  // ===================================================================
+  async function vistaAdmin(session) {
+    pantallaCarga();
+    const st = { tab: "premios", filtroPartner: "", filtroFactura: "presentada", busqueda: "" };
+    let partners = [], pendientes = [], facturas = [], cuentas = [], sinPartner = [], logs = [];
+
+    async function cargar() {
+      [partners, pendientes, facturas, cuentas, sinPartner, logs] = await Promise.all([
+        traerTodo(() => sb.from("partners").select("*").order("nombre")),
+        traerTodo(() => sb.from("premios").select("*, cuentas(nombre)").eq("estado", "pendiente").lte("periodo", mesActual()).order("periodo")),
+        traerTodo(() => sb.from("facturas").select("*").order("creado_en", { ascending: false })),
+        traerTodo(() => sb.from("cuentas").select("hubspot_deal_id,partner_id,nombre,estado,fecha_creacion,fecha_alta,pais,codigo").order("fecha_creacion", { ascending: false })),
+        traerTodo(() => sb.from("codigos_sin_partner").select("*").order("cantidad", { ascending: false })),
+        sb.from("sync_log").select("*").order("ejecutado_en", { ascending: false }).limit(20).then((r) => r.data || []),
+      ]);
+    }
+    try { await cargar(); } catch (e) { console.error(e); return toast("No se pudieron cargar los datos."); }
+
+    const nombrePartner = (id) => partners.find((p) => p.id === id)?.nombre || "—";
+    const contenido = el("div");
+
+    function pintar() {
+      contenido.replaceChildren(
+        tabs([
+          { id: "premios", t: "Premios a pagar", n: pendientes.length },
+          { id: "facturas", t: "Facturas", n: facturas.filter((f) => f.estado === "presentada").length },
+          { id: "partners", t: "Partners", n: partners.length },
+          { id: "cuentas", t: "Cuentas", n: cuentas.length },
+          { id: "sync", t: "Sync" },
+        ], st.tab, (t) => { st.tab = t; pintar(); }),
+        { premios: panelPremios, facturas: panelFacturas, partners: panelPartners, cuentas: panelCuentas, sync: panelSync }[st.tab]());
+    }
+
+    function selectorPartner(valor, onchange, todosLbl = "Todos los partners") {
+      return el("select", { class: "input", "aria-label": "Partner", onchange: (e) => onchange(e.target.value) },
+        el("option", { value: "", text: todosLbl }),
+        partners.map((p) => el("option", { value: p.id, selected: valor === p.id, text: p.nombre })));
+    }
+
+    // ---- Premios a pagar ----
+    function panelPremios() {
+      const sel = new Set();
+      const lista = pendientes.filter((p) => !st.filtroPartner || p.partner_id === st.filtroPartner);
+      const grupos = new Map();
+      lista.forEach((p) => { if (!grupos.has(p.partner_id)) grupos.set(p.partner_id, []); grupos.get(p.partner_id).push(p); });
+      const filas = [];
+      for (const [pid, ps] of grupos) {
+        const tot = ps.reduce((s, p) => s + (+p.monto || 0), 0);
+        const chkGrupo = el("input", { type: "checkbox", "aria-label": "Seleccionar todas las cuotas de " + nombrePartner(pid),
+          onchange: (e) => { ps.forEach((p) => { const c = document.getElementById("chk-" + p.id); c.checked = e.target.checked; c.dispatchEvent(new Event("change")); }); } });
+        filas.push(el("tr", { class: "group-row" }, el("td", {}, chkGrupo),
+          el("td", { colspan: "3", text: `${nombrePartner(pid)} · ${pl(ps.length, "cuota", "cuotas")}` }), el("td", { class: "r num", text: plata(tot) }), el("td")));
+        ps.forEach((p) => {
+          const monto = el("input", { class: "input num", type: "number", min: "0", step: "0.01", value: p.monto ?? "", style: "max-width:130px;text-align:right", "aria-label": "Monto",
+            onchange: async (e) => {
+              const v = e.target.value === "" ? null : +e.target.value;
+              const { error } = await sb.from("premios").update({ monto: v }).eq("id", p.id);
+              if (error) return toast("No se pudo guardar el monto");
+              p.monto = v; toast("Monto actualizado");
+            } });
+          filas.push(el("tr", {},
+            el("td", {}, el("input", { type: "checkbox", id: "chk-" + p.id, "aria-label": "Seleccionar cuota", onchange: (e) => e.target.checked ? sel.add(p.id) : sel.delete(p.id) })),
+            el("td", { text: p.cuentas?.nombre || p.cuenta_id }),
+            el("td", { class: "muted", text: `Cuota ${p.cuota}/5` }),
+            el("td", { text: mes(p.periodo) }),
+            el("td", { class: "r" }, monto),
+            el("td", {}, badgePremio(p))));
+        });
+      }
+      const btnPagar = el("button", { class: "btn btn-primary btn-sm", onclick: async () => {
+        if (!sel.size) return toast("Seleccioná al menos una cuota");
+        if (!confirm(`¿Marcar ${sel.size} cuota(s) como pagadas con fecha de hoy?`)) return;
+        const ids = [...sel];
+        const { error } = await sb.from("premios").update({ estado: "pagado", fecha_pago: hoyISO() }).in("id", ids);
+        if (error) return toast("No se pudo actualizar");
+        pendientes = pendientes.filter((p) => !sel.has(p.id)); toast(`${ids.length} cuota(s) marcadas como pagadas ✔`); pintar();
+      } }, "Marcar seleccionadas como pagadas");
+      return el("section", { class: "panel" },
+        el("div", { class: "panel-head" }, el("h3", { text: "Cuotas devengadas sin pagar" }), el("div", { class: "spacer" }),
+          selectorPartner(st.filtroPartner, (v) => { st.filtroPartner = v; pintar(); }), btnPagar),
+        tabla([{ t: "" }, { t: "Cuenta" }, { t: "Cuota" }, { t: "Mes" }, { t: "Monto", r: true }, { t: "Estado" }], filas, "No hay cuotas pendientes de pago. 🎉"));
+    }
+
+    // ---- Facturas ----
+    function panelFacturas() {
+      const lista = facturas.filter((f) => (!st.filtroFactura || f.estado === st.filtroFactura) && (!st.filtroPartner || f.partner_id === st.filtroPartner));
+      const filas = lista.map((f) => el("tr", {},
+        el("td", { class: "num", text: fecha(f.creado_en) }),
+        el("td", { text: nombrePartner(f.partner_id) }),
+        el("td", { text: f.numero || "—" }),
+        el("td", { class: "r num", text: plata(f.importe) }),
+        el("td", {}, badgeFactura(f.estado), f.nota_admin ? el("div", { class: "muted", text: f.nota_admin }) : null),
+        el("td", {}, el("div", { class: "actions" },
+          el("button", { class: "btn btn-sm", onclick: () => abrirArchivo(f.archivo_path) }, "Ver"),
+          f.comprobante_path ? el("button", { class: "btn btn-sm", onclick: () => abrirArchivo(f.comprobante_path) }, "Comprobante") : null,
+          f.estado !== "pagada" ? el("button", { class: "btn btn-sm btn-primary", onclick: () => dlgPagar(f) }, "Marcar pagada") : null,
+          f.estado === "presentada" ? el("button", { class: "btn btn-sm", onclick: () => dlgRechazar(f) }, "Rechazar") : null))));
+      const selEstado = el("select", { class: "input", "aria-label": "Estado", onchange: (e) => { st.filtroFactura = e.target.value; pintar(); } },
+        [["", "Todos los estados"], ["presentada", "Presentadas"], ["pagada", "Pagadas"], ["rechazada", "Rechazadas"]]
+          .map(([v, t]) => el("option", { value: v, selected: st.filtroFactura === v, text: t })));
+      return el("section", { class: "panel" },
+        el("div", { class: "panel-head" }, el("h3", { text: "Facturas de partners" }), el("div", { class: "spacer" }),
+          selectorPartner(st.filtroPartner, (v) => { st.filtroPartner = v; pintar(); }), selEstado),
+        tabla([{ t: "Subida" }, { t: "Partner" }, { t: "Número" }, { t: "Importe", r: true }, { t: "Estado" }, { t: "" }], filas, "No hay facturas con ese filtro."));
+    }
+
+    function dlgPagar(f) {
+      const arch = el("input", { class: "input", type: "file", accept: "application/pdf,image/png,image/jpeg", id: "comp" });
+      const msg = el("div");
+      const ok = el("button", { class: "btn btn-primary", onclick: async () => {
+        const file = arch.files[0]; let path = f.comprobante_path;
+        if (file) {
+          const err = validarArchivo(file); if (err) return msg.replaceChildren(el("div", { class: "msg msg-error", text: err }));
+          ok.disabled = true;
+          path = `${f.partner_id}/comprobantes/${Date.now()}-${slugArchivo(file.name)}`;
+          const up = await sb.storage.from("facturas").upload(path, file, { contentType: file.type });
+          if (up.error) { ok.disabled = false; return msg.replaceChildren(el("div", { class: "msg msg-error", text: "No se pudo subir el comprobante." })); }
+        }
+        const { error } = await sb.from("facturas").update({ estado: "pagada", comprobante_path: path, nota_admin: null }).eq("id", f.id);
+        if (error) { ok.disabled = false; return msg.replaceChildren(el("div", { class: "msg msg-error", text: "No se pudo actualizar." })); }
+        Object.assign(f, { estado: "pagada", comprobante_path: path, nota_admin: null }); d.close(); toast("Factura marcada como pagada ✔"); pintar();
+      } }, "Confirmar");
+      const d = dialogo(`Pagar factura de ${nombrePartner(f.partner_id)}`,
+        [msg, el("div", { class: "field" }, el("label", { for: "comp", text: "Comprobante de transferencia (opcional, el partner lo va a ver)" }), arch),
+          el("p", { class: "help", text: "Recordá marcar también las cuotas como pagadas en “Premios a pagar”." })],
+        [el("button", { class: "btn", onclick: () => d.close() }, "Cancelar"), ok]);
+    }
+
+    function dlgRechazar(f) {
+      const nota = el("textarea", { class: "input", rows: "3", id: "nota", placeholder: "Ej: falta el CAE / el importe no coincide" });
+      const d = dialogo("Rechazar factura",
+        el("div", { class: "field" }, el("label", { for: "nota", text: "Motivo (lo ve el partner)" }), nota),
+        [el("button", { class: "btn", onclick: () => d.close() }, "Cancelar"),
+          el("button", { class: "btn btn-primary", onclick: async () => {
+            const { error } = await sb.from("facturas").update({ estado: "rechazada", nota_admin: nota.value.trim() || null }).eq("id", f.id);
+            if (error) return toast("No se pudo actualizar");
+            Object.assign(f, { estado: "rechazada", nota_admin: nota.value.trim() || null }); d.close(); toast("Factura rechazada"); pintar();
+          } }, "Rechazar")]);
+    }
+
+    // ---- Partners ----
+    function panelPartners() {
+      const nCuentas = {}; const nClientes = {};
+      cuentas.forEach((c) => { nCuentas[c.partner_id] = (nCuentas[c.partner_id] || 0) + 1; if (c.estado === "cliente") nClientes[c.partner_id] = (nClientes[c.partner_id] || 0) + 1; });
+      const acceso = (p) => !p.activo ? ["Inactivo", "b-gris"] : !p.user_id ? ["Invitación pendiente", "b-ambar"] : ["Con acceso", "b-verde"];
+      const q = norm(st.busqueda);
+      const filas = partners.filter((p) => !q || norm(p.nombre + " " + p.email + " " + (p.codigos || []).join(" ")).includes(q)).map((p) => {
+        const [t, c] = acceso(p);
+        return el("tr", {},
+          el("td", {}, el("div", { text: p.nombre }), el("div", { class: "muted", text: p.email })),
+          el("td", {}, (p.codigos || []).map((k) => el("span", { class: "code-pill", text: k }))),
+          el("td", { text: p.pais || "—" }),
+          el("td", { class: "r num", text: fmtNum.format(nCuentas[p.id] || 0) }),
+          el("td", { class: "r num", text: fmtNum.format(nClientes[p.id] || 0) }),
+          el("td", {}, el("span", { class: "badge " + c, text: t })),
+          el("td", {}, el("button", { class: "btn btn-sm", onclick: () => dlgPartner(p) }, "Editar")));
+      });
+      const busq = el("input", { class: "input", type: "search", placeholder: "Buscar partner o código…", value: st.busqueda, "aria-label": "Buscar",
+        oninput: (e) => { st.busqueda = e.target.value; const pos = e.target.selectionStart; pintar(); const n = contenido.querySelector('input[type="search"]'); n.focus(); n.setSelectionRange(pos, pos); } });
+
+      const filasSin = sinPartner.map((s) => {
+        const selP = selectorPartner("", () => {}, "Asignar a…");
+        return el("tr", {},
+          el("td", {}, el("span", { class: "code-pill", text: s.codigo_key })),
+          el("td", { class: "muted", text: s.ejemplo || "" }),
+          el("td", { class: "r num", text: s.cantidad }),
+          el("td", {}, el("div", { class: "actions" }, selP, el("button", { class: "btn btn-sm", onclick: async () => {
+            const p = partners.find((x) => x.id === selP.value); if (!p) return toast("Elegí un partner");
+            const cods = [...new Set([...(p.codigos || []), s.codigo_key])];
+            const { error } = await sb.from("partners").update({ codigos: cods }).eq("id", p.id);
+            if (error) return toast("No se pudo asignar");
+            p.codigos = cods; sinPartner = sinPartner.filter((x) => x !== s); toast(`Código asignado a ${p.nombre}. Se refleja en el próximo sync.`); pintar();
+          } }, "Asignar"))));
+      });
+
+      return el("div", {},
+        el("section", { class: "panel" },
+          el("div", { class: "panel-head" }, el("h3", { text: "Partners" }), el("div", { class: "spacer" }), busq,
+            el("button", { class: "btn btn-primary btn-sm", onclick: () => dlgPartner(null) }, "+ Nuevo partner")),
+          tabla([{ t: "Partner" }, { t: "Códigos" }, { t: "País" }, { t: "Cuentas", r: true }, { t: "Clientes", r: true }, { t: "Acceso" }, { t: "" }], filas, "Todavía no hay partners cargados."),
+          el("div", { class: "panel-body" }, el("p", { class: "help", style: "margin:0", text: "Al crear un partner, el próximo sync le manda un mail para que elija su contraseña. Los cambios de códigos también se aplican en el próximo sync (cada 2 horas, o corrélo a mano desde GitHub → Actions)." }))),
+        el("section", { class: "panel" },
+          el("div", { class: "panel-head" }, el("h3", { text: "Códigos “partner” en HubSpot sin asignar" })),
+          tabla([{ t: "Clave" }, { t: "Ejemplo en HubSpot" }, { t: "Deals", r: true }, { t: "" }], filasSin, "Todos los códigos están asignados.")));
+    }
+
+    function dlgPartner(p) {
+      const esNuevo = !p; p = p || { nombre: "", email: "", pais: "Argentina", codigos: [], activo: true };
+      const nombre = el("input", { class: "input", id: "pn", value: p.nombre, required: true });
+      const email = el("input", { class: "input", id: "pe", type: "email", value: p.email, required: true, disabled: !esNuevo && !!p.user_id });
+      const pais = el("select", { class: "input", id: "pp" }, ["Argentina", "Chile", "México", "Colombia", "Uruguay", "Paraguay", "Perú", "Brasil", "España"].map((x) => el("option", { value: x, selected: p.pais === x, text: x })));
+      const cods = el("input", { class: "input", id: "pc", value: (p.codigos || []).join(", "), placeholder: "Ej: PARTNER.GIUPPONE, alejogiuppone" });
+      const activo = el("input", { type: "checkbox", id: "pa", checked: p.activo });
+      const msg = el("div");
+      const ok = el("button", { class: "btn btn-primary", onclick: async () => {
+        msg.replaceChildren();
+        const fila = {
+          nombre: nombre.value.trim(), pais: pais.value, activo: activo.checked,
+          codigos: [...new Set(cods.value.split(/[,;\s]+/).map(claveCodigo).filter(Boolean))],
+        };
+        if (esNuevo || !p.user_id) fila.email = email.value.trim().toLowerCase();
+        if (!fila.nombre || (fila.email !== undefined && !/^\S+@\S+\.\S+$/.test(fila.email))) return msg.replaceChildren(el("div", { class: "msg msg-error", text: "Completá nombre y un email válido." }));
+        if (!fila.codigos.length) return msg.replaceChildren(el("div", { class: "msg msg-error", text: "Cargá al menos un código." }));
+        const otro = partners.find((x) => x.id !== p.id && (x.codigos || []).some((k) => fila.codigos.includes(k)));
+        if (otro) return msg.replaceChildren(el("div", { class: "msg msg-error", text: `Ese código ya es de ${otro.nombre}.` }));
+        ok.disabled = true;
+        const r = esNuevo ? await sb.from("partners").insert(fila).select().single() : await sb.from("partners").update(fila).eq("id", p.id).select().single();
+        ok.disabled = false;
+        if (r.error) return msg.replaceChildren(el("div", { class: "msg msg-error", text: r.error.code === "23505" ? "Ya existe un partner con ese email." : "No se pudo guardar." }));
+        if (esNuevo) partners.push(r.data); else Object.assign(p, r.data);
+        partners.sort((a, b) => a.nombre.localeCompare(b.nombre));
+        d.close(); toast(esNuevo ? "Partner creado. La invitación sale en el próximo sync." : "Partner actualizado"); pintar();
+      } }, esNuevo ? "Crear partner" : "Guardar");
+      const d = dialogo(esNuevo ? "Nuevo partner" : "Editar partner", [msg,
+        el("div", { class: "field" }, el("label", { for: "pn", text: "Nombre o razón social" }), nombre),
+        el("div", { class: "field" }, el("label", { for: "pe", text: "Email (con este entra al portal)" }), email),
+        el("div", { class: "field" }, el("label", { for: "pp", text: "País" }), pais),
+        el("div", { class: "field" }, el("label", { for: "pc", text: "Códigos promo (separados por coma)" }), cods,
+          el("p", { class: "help", text: "Da igual el formato: PARTNER.GIUPPONE, partner-giuppone y FUDO.PARTNER-GIUPPONE son el mismo código." })),
+        el("label", { style: "display:flex;gap:8px;align-items:center" }, activo, "Activo (puede entrar al portal)")],
+        [el("button", { class: "btn", onclick: () => d.close() }, "Cancelar"), ok]);
+    }
+
+    // ---- Cuentas ----
+    function panelCuentas() {
+      const q = norm(st.busqueda);
+      const lista = cuentas.filter((c) => (!st.filtroPartner || c.partner_id === st.filtroPartner) && (!q || norm(c.nombre + " " + (c.codigo || "")).includes(q)));
+      const filas = lista.slice(0, 500).map((c) => el("tr", {},
+        el("td", {}, el("a", { href: `https://app.hubspot.com/contacts/5096255/record/0-3/${encodeURIComponent(c.hubspot_deal_id)}`, target: "_blank", rel: "noopener", text: c.nombre })),
+        el("td", { text: nombrePartner(c.partner_id) }),
+        el("td", {}, badgeCuenta(c.estado)),
+        el("td", { class: "num", text: fecha(c.fecha_creacion) }),
+        el("td", { class: "num", text: fecha(c.fecha_alta) }),
+        el("td", { text: c.pais || "—" })));
+      const busq = el("input", { class: "input", type: "search", placeholder: "Buscar cuenta o código…", value: st.busqueda, "aria-label": "Buscar",
+        oninput: (e) => { st.busqueda = e.target.value; const pos = e.target.selectionStart; pintar(); const n = contenido.querySelector('input[type="search"]'); n.focus(); n.setSelectionRange(pos, pos); } });
+      return el("section", { class: "panel" },
+        el("div", { class: "panel-head" }, el("h3", { text: `Cuentas (${fmtNum.format(lista.length)})` }), el("div", { class: "spacer" }),
+          selectorPartner(st.filtroPartner, (v) => { st.filtroPartner = v; pintar(); }), busq),
+        tabla([{ t: "Cuenta" }, { t: "Partner" }, { t: "Estado" }, { t: "Creada" }, { t: "Cliente desde" }, { t: "País" }], filas, "No hay cuentas con ese filtro."),
+        lista.length > 500 ? el("div", { class: "panel-body muted", text: "Mostrando las primeras 500. Usá el buscador o el filtro de partner." }) : null);
+    }
+
+    // ---- Sync ----
+    function panelSync() {
+      const filas = logs.map((l) => el("tr", {},
+        el("td", { class: "num", text: new Date(l.ejecutado_en).toLocaleString("es-AR", FMT_FECHA_HORA) }),
+        el("td", {}, el("span", { class: "badge " + (l.ok ? "b-verde" : "b-rojo"), text: l.ok ? "OK" : "Error" })),
+        el("td", { class: "r num", text: l.cuentas ?? "—" }),
+        el("td", { class: "r num", text: l.invitaciones ?? "—" }),
+        el("td", { class: "muted", text: l.detalle || "" })));
+      return el("section", { class: "panel" },
+        el("div", { class: "panel-head" }, el("h3", { text: "Últimas sincronizaciones con HubSpot" })),
+        tabla([{ t: "Fecha" }, { t: "Resultado" }, { t: "Cuentas", r: true }, { t: "Invitaciones", r: true }, { t: "Detalle" }], filas, "Todavía no corrió ningún sync."));
+    }
+
+    const ultimoOk = logs.find((l) => l.ok);
+    const totalPend = pendientes.reduce((s, p) => s + (+p.monto || 0), 0);
+    app.replaceChildren(
+      topbar("Admin", session.user.email),
+      el("main", { class: "wrap" },
+        el("div", { class: "hello" }, el("h2", { text: "Panel de administración" }),
+          el("p", { text: ultimoOk ? "Último sync: " + new Date(ultimoOk.ejecutado_en).toLocaleString("es-AR", FMT_FECHA_HORA) : "Todavía no corrió el sync." })),
+        el("div", { class: "kpis" },
+          kpi("Partners activos", fmtNum.format(partners.filter((p) => p.activo).length), `${partners.filter((p) => p.activo && !p.user_id).length} con invitación pendiente`),
+          kpi("Cuentas con código", fmtNum.format(cuentas.length), `${fmtNum.format(cuentas.filter((c) => c.estado === "cliente").length)} clientes`),
+          kpi("Premios a pagar", plata(totalPend), pl(pendientes.length, "cuota devengada", "cuotas devengadas")),
+          kpi("Facturas a revisar", fmtNum.format(facturas.filter((f) => f.estado === "presentada").length), pl(sinPartner.length, "código sin asignar", "códigos sin asignar"))),
+        contenido));
+    pintar();
+  }
+
+  // ===================================================================
+  // Arranque
+  // ===================================================================
+  sb.auth.onAuthStateChange((evento) => {
+    if (evento === "PASSWORD_RECOVERY") vistaNuevaPassword(false);
+  });
+
+  (async () => {
+    const { data: { session } } = await sb.auth.getSession();
+    if (FLUJO_PASSWORD && session) return vistaNuevaPassword(ES_INVITACION);
+    if (!session && /error_code=|error=/.test(HASH_INICIAL)) {
+      history.replaceState(null, "", location.pathname);
+      return vistaLogin("El link venció o ya se usó. Pedí uno nuevo con “¿Olvidaste tu contraseña?”.");
+    }
+    if (!session) return vistaLogin();
+    vistaInicio(session);
+  })();
+})();

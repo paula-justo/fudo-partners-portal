@@ -1,0 +1,23 @@
+name: Sync HubSpot → Portal de Partners
+
+on:
+  schedule:
+    - cron: "0 */2 * * *"   # cada 2 horas (UTC)
+  workflow_dispatch:         # botón "Run workflow" para correrlo a mano
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r sync/requirements.txt
+      - run: python sync/sync_hubspot.py
+        env:
+          HUBSPOT_TOKEN: ${{ secrets.HUBSPOT_TOKEN }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+          PORTAL_URL: ${{ vars.PORTAL_URL }}
