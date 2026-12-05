@@ -5,8 +5,8 @@ Qué hace en cada corrida:
   1. Invita por mail a los partners nuevos (los que cargó un admin y todavía no tienen usuario).
   2. Trae de HubSpot todos los deals con un código promo "partner".
   3. Asigna cada deal a su partner según el código y actualiza la tabla `cuentas`.
-  4. Genera las 5 cuotas de premio de cada cuenta que pasó a cliente, cancela
-     las cuotas pendientes posteriores a una baja (función post_sync en la base).
+  4. Trae de Metabase lo que pagó cada cuenta cliente y arma sus 5 cuotas de premio
+     (ver regla en `cuotas_de_premio`). Las cuotas ya pagadas al partner no se tocan nunca.
   5. Deja registrados los códigos que no son de ningún partner (para asignarlos desde el admin).
 
 Variables de entorno (en GitHub → Settings → Secrets and variables → Actions):
@@ -14,6 +14,8 @@ Variables de entorno (en GitHub → Settings → Secrets and variables → Actio
   SUPABASE_URL           https://xxxx.supabase.co
   SUPABASE_SERVICE_KEY   secret key de Supabase (sb_secret_... o la service_role vieja) — ¡secreta!
   PORTAL_URL             URL pública del portal (para el link de la invitación)
+  METABASE_URL           https://... (la URL de Metabase de Fudo)
+  METABASE_API_KEY       API key de Metabase con permiso de SQL sobre la base 4 — ¡secreta!
 """
 from __future__ import annotations
 
@@ -27,6 +29,9 @@ import requests
 
 HUBSPOT = "https://api.hubapi.com"
 CANT_CUOTAS = 5
+DIA_CORTE = 15          # primer pago que arranca después de este día → se suma a la cuota 1
+METABASE_DB = 4         # "Fudata Clickhouse"
+CUENTAS_POR_CONSULTA = 250
 
 DEAL_PROPS = [
     "dealname", "codigo_promocional", "pipeline", "dealstage", "createdate",
@@ -104,22 +109,74 @@ def sumar_meses(d: date, n: int) -> date:
     return date(d.year + m // 12, m % 12 + 1, 1)
 
 
-def cuotas_de_premio(cuenta: dict) -> list[dict]:
-    """5 cuotas mensuales desde el mes en que la cuenta pasó a cliente."""
-    if cuenta["estado"] not in ("cliente", "baja") or not cuenta.get("fecha_alta"):
+def cuotas_de_premio(cuenta: dict, meses_pagados: list[dict]) -> list[dict]:
+    """Regla de premios (definida por Paula, dic-2026):
+
+    - Cada cuota = un mes que el cliente efectivamente pagó (pagos aprobados, con IVA y
+      con el descuento aplicado). Meses rechazados o reembolsados no cuentan.
+    - Si el primer mes pagado arranca el día 15 o antes, es la cuota 1.
+      Si arranca después del 15 (pago proporcional), ese monto se suma a la cuota 1,
+      que pasa a ser el primer mes completo. Así el partner cobra 5 meses enteros + el proporcional.
+    - Pagos trimestrales/semestrales/anuales vienen ya repartidos por mes desde la consulta.
+
+    meses_pagados: [{"mes": "2026-11-01", "dia_inicio": 19, "monto": 34770.0}, ...]
+    """
+    if cuenta["estado"] not in ("cliente", "baja") or not meses_pagados:
         return []
-    alta = date.fromisoformat(cuenta["fecha_alta"])
-    return [
-        {
+    meses = sorted(meses_pagados, key=lambda m: m["mes"])
+    extra, extra_mes = 0.0, None
+    if int(meses[0]["dia_inicio"]) > DIA_CORTE:
+        extra, extra_mes = float(meses[0]["monto"]), meses[0]["mes"]
+        meses = meses[1:]
+    cuotas = []
+    for i, m in enumerate(meses[:CANT_CUOTAS]):
+        monto = float(m["monto"]) + (extra if i == 0 else 0.0)
+        cuotas.append({
             "cuenta_id": cuenta["hubspot_deal_id"],
-            "partner_id": cuenta["partner_id"],
             "cuota": i + 1,
-            "periodo": sumar_meses(alta, i).isoformat(),
-            "monto": cuenta.get("abono_mensual"),
-            "estado": "pendiente",
-        }
-        for i in range(CANT_CUOTAS)
-    ]
+            "periodo": str(m["mes"])[:10],
+            "monto": round(monto, 2),
+            "comentario": (f"Incluye el pago proporcional de {nombre_mes(extra_mes)}" if i == 0 and extra_mes else None),
+        })
+    return cuotas
+
+
+MESES_ES = ["enero", "febrero", "marzo", "abril", "mayo", "junio", "julio",
+            "agosto", "septiembre", "octubre", "noviembre", "diciembre"]
+
+
+def nombre_mes(iso: str) -> str:
+    y, m = str(iso)[:7].split("-")
+    return f"{MESES_ES[int(m) - 1]} {y}"
+
+
+SQL_MESES_PAGADOS = """
+WITH pagos AS (
+  SELECT a.account_id AS account_id,
+         toDate(parseDateTimeBestEffort(extract(p.period, '^\\["([^"]+)"'))) AS desde,
+         multiIf(p.frequency = 'quarterly', 3, p.frequency = 'biannually', 6, p.frequency = 'yearly', 12, 1) AS meses,
+         toFloat64(p.amount_after_discount_local) AS monto
+  FROM fudata_v2.account_payments_fact AS p FINAL
+  JOIN fudata_v2.accounts AS a FINAL ON a.account_key = p.account_key
+  WHERE a.account_id IN ({ids})
+    AND p.status = 'APPROVED'
+    AND p.account_payment_type IN ('regular', 'bank_transfer')
+    AND toFloat64(p.amount_after_discount_local) > 0
+),
+por_mes AS (
+  SELECT account_id, addMonths(toStartOfMonth(desde), i) AS mes,
+         if(i = 0, toDayOfMonth(desde), 1) AS dia_inicio, monto / meses AS monto_mes
+  FROM pagos ARRAY JOIN range(meses) AS i
+),
+agrupado AS (
+  SELECT account_id, mes, min(dia_inicio) AS dia_inicio, round(sum(monto_mes), 2) AS monto
+  FROM por_mes GROUP BY account_id, mes
+)
+SELECT account_id, toString(mes) AS mes, dia_inicio, monto
+FROM (SELECT *, row_number() OVER (PARTITION BY account_id ORDER BY mes) AS rn FROM agrupado)
+WHERE rn <= {max_meses}
+ORDER BY account_id, mes
+"""
 
 
 def armar_cuentas(deals: list[dict], partners: list[dict], etapas: dict) -> tuple[list[dict], dict]:
@@ -215,6 +272,40 @@ class HubSpot:
             time.sleep(0.3)  # el search de HubSpot admite ~5 req/s
 
 
+class Metabase:
+    def __init__(self, url: str, api_key: str):
+        self.url = url.rstrip("/")
+        self.s = requests.Session()
+        self.s.headers.update({"x-api-key": api_key, "Content-Type": "application/json"})
+
+    def sql(self, query: str) -> list[list]:
+        r = self.s.post(f"{self.url}/api/dataset", timeout=180,
+                        json={"database": METABASE_DB, "type": "native", "native": {"query": query}})
+        if r.status_code >= 400:
+            raise RuntimeError(f"Metabase {r.status_code}: {r.text[:500]}")
+        j = r.json()
+        if j.get("error") or j.get("status") == "failed":
+            raise RuntimeError(f"Metabase: {str(j.get('error'))[:500]}")
+        return j["data"]["rows"]
+
+    def meses_pagados(self, account_ids: list[int]) -> dict[int, list[dict]]:
+        """{account_id: [{"mes", "dia_inicio", "monto"}, ...]} — primeros 6 meses pagados."""
+        out: dict[int, list[dict]] = {}
+        ids = sorted({int(x) for x in account_ids})
+        for i in range(0, len(ids), CUENTAS_POR_CONSULTA):
+            lote = ",".join(str(x) for x in ids[i:i + CUENTAS_POR_CONSULTA])  # solo enteros: sin riesgo de inyección
+            for acc, mes, dia, monto in self.sql(SQL_MESES_PAGADOS.format(ids=lote, max_meses=CANT_CUOTAS + 1)):
+                out.setdefault(int(acc), []).append({"mes": str(mes)[:10], "dia_inicio": int(dia), "monto": float(monto)})
+        return out
+
+
+def id_fudo(valor) -> int | None:
+    try:
+        return int(str(valor).strip().split(".")[0])
+    except (TypeError, ValueError):
+        return None
+
+
 class Supabase:
     def __init__(self, url: str, service_key: str):
         self.url = url.rstrip("/")
@@ -293,12 +384,14 @@ def invitar_pendientes(sb: Supabase, portal_url: str) -> int:
 
 
 def correr():
-    for var in ("HUBSPOT_TOKEN", "SUPABASE_URL", "SUPABASE_SERVICE_KEY", "PORTAL_URL"):
+    for var in ("HUBSPOT_TOKEN", "SUPABASE_URL", "SUPABASE_SERVICE_KEY", "PORTAL_URL",
+                "METABASE_URL", "METABASE_API_KEY"):
         if not os.environ.get(var):
             sys.exit(f"Falta la variable {var}")
 
     hs = HubSpot(os.environ["HUBSPOT_TOKEN"])
     sb = Supabase(os.environ["SUPABASE_URL"], os.environ["SUPABASE_SERVICE_KEY"])
+    mb = Metabase(os.environ["METABASE_URL"], os.environ["METABASE_API_KEY"])
     invitaciones = 0
     try:
         print("1) Invitaciones")
@@ -321,8 +414,12 @@ def correr():
         for c in cuentas:
             c["actualizado_en"] = corrida
         sb.upsert("cuentas", cuentas, "hubspot_deal_id")
-        premios = [q for c in cuentas for q in cuotas_de_premio(c)]
-        sb.upsert("premios", premios, "cuenta_id,cuota", ignorar_duplicados=True)
+        print("4) Metabase (pagos de los clientes)")
+        con_premio = [c for c in cuentas if c["estado"] in ("cliente", "baja") and id_fudo(c.get("fudo_account_id"))]
+        pagos = mb.meses_pagados([id_fudo(c["fudo_account_id"]) for c in con_premio])
+        premios = [q for c in con_premio for q in cuotas_de_premio(c, pagos.get(id_fudo(c["fudo_account_id"]), []))]
+        print(f"  cuentas cliente con ID Fudo: {len(con_premio)} · con pagos: {len(pagos)} · cuotas: {len(premios)}")
+        sb.rpc("sync_premios", {"p_cuentas": [c["hubspot_deal_id"] for c in con_premio], "p_cuotas": premios})
         # Cancela cuotas post-baja, limpia cuentas que dejaron de ser cliente
         # y borra las que ya no vienen de HubSpot (si no tienen premios pagados).
         sb.rpc("post_sync", {"p_corrida": corrida})

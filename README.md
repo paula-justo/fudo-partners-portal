@@ -11,7 +11,7 @@ Y un **panel de admin** (para el equipo de Fudo) para cargar partners, asignar c
 ## Cómo funciona
 
 ```
-HubSpot (deals con código PARTNER…)
+HubSpot (deals con código PARTNER…) + Metabase (pagos de los clientes)
       │  cada 2 horas, GitHub Action  (sync/sync_hubspot.py)
       ▼
 Supabase (base + login + archivos)  ◄──── web/ (portal, publicado en GitHub Pages)
@@ -21,7 +21,7 @@ Supabase (base + login + archivos)  ◄──── web/ (portal, publicado en G
 - **Vínculo cuenta → partner**: por el campo `codigo_promocional` del deal. Da igual cómo esté escrito:
   `PARTNER.GIUPPONE`, `partner-giuppone`, `FUDO.PARTNER-GIUPPONE` → clave `giuppone`.
   Si un partner usa dos códigos distintos (ej. `giuppone` y `alejogiuppone`), se le cargan los dos.
-- **Premios**: cuando una cuenta pasa a cliente, se generan 5 cuotas mensuales desde el mes de alta, con monto = `Abono mensual ($)` del deal (editable por el admin). Si la cuenta se da de baja, las cuotas posteriores se cancelan.
+- **Premios**: salen de lo que **cada cliente pagó de verdad**, según Metabase (`fudata_v2.account_payments_fact`). Ver la regla en *Cómo se calculan los premios*.
 - **Altas de partners**: el admin crea el partner en el portal → en el próximo sync le llega un mail para elegir su contraseña.
 
 ---
@@ -97,6 +97,8 @@ En **Project Settings → API** (o **Data API**) vas a ver:
      - `SUPABASE_SERVICE_KEY` → la **service_role** key
    - Pestaña **Variables** → **New repository variable**:
      - `PORTAL_URL` → la URL del Paso 7 (con la `/` final)
+     - `METABASE_URL` → la URL de Metabase de Fudo (sin `/` al final)
+   - Y un cuarto secret: `METABASE_API_KEY` → una API key de Metabase (**Admin → Settings → Authentication → API keys**) asignada a un grupo con permiso de SQL sobre la base *Fudata Clickhouse*.
 3. **Actions** → *Sync HubSpot → Portal de Partners* → **Run workflow**. Tarda 1–2 minutos.
 4. Desde ahí corre solo cada 2 horas.
 
@@ -120,14 +122,15 @@ En **Project Settings → API** (o **Data API**) vas a ver:
 | Ver si el sync anda | **Sync** (o GitHub → Actions). |
 | Reenviar invitación / resetear acceso | El partner usa *¿Olvidaste tu contraseña?* en el login. |
 
-## Supuestos para validar
+## Cómo se calculan los premios
 
-- **Cuota 1 = mes en que la cuenta pasa a cliente** (`closedate`), y siguen 4 meses más.
-- **Monto de cada cuota = `Abono mensual ($)` del deal**. Si viene vacío, queda en “—” y lo cargás a mano en *Premios a pagar*.
-- **Estado de la cuenta** según la etapa del deal: “Cliente/Cierre ganado” → Cliente, “Baja” → Baja, “Perdido” → Perdida, el resto → En proceso.
-- Una cuenta que vuelve a “en proceso” o “perdida” pierde sus cuotas no pagadas; las pagadas no se tocan nunca.
+- **Cuentas**: salen de HubSpot (deals con código partner). El estado sale de la etapa del deal: “Cliente/Cierre ganado” → Cliente, “Baja” → Baja, “Perdido” → Perdida, el resto → En proceso.
+- **Cuotas**: solo para cuentas Cliente o Baja con *ID de cuenta Fudo* cargado en HubSpot. Cada cuota es **un mes que el cliente efectivamente pagó** (pagos `APPROVED` en Metabase; rechazados y reembolsados no cuentan), por el **monto pagado con IVA y con el descuento aplicado**.
+- **Primer mes**: si el primer pago arranca el **día 15 o antes**, es la cuota 1. Si arranca **después del 15**, ese pago proporcional **se suma a la cuota 1** (el primer mes completo). El partner cobra 5 meses enteros + el proporcional.
+- **Pagos trimestrales, semestrales o anuales** se reparten en partes iguales entre los meses que cubren.
+- Las cuotas aparecen a medida que el cliente paga; si un pago se reembolsa, la cuota pendiente se recalcula o desaparece. **Una cuota ya marcada como pagada al partner no se toca nunca.**
 
-Si algo de esto no es como lo liquidan hoy, se ajusta en `sync/sync_hubspot.py` (funciones `estado_por_etapa` y `cuotas_de_premio`).
+Si la regla cambia, se ajusta en `sync/sync_hubspot.py` (`cuotas_de_premio` y `SQL_MESES_PAGADOS`).
 
 ## Estructura
 

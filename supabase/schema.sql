@@ -137,6 +137,26 @@ create trigger cuentas_cambio_partner_trg after update of partner_id on public.c
   for each row when (old.partner_id is distinct from new.partner_id)
   execute function public.cuentas_cambio_partner();
 
+-- Guarda las cuotas que calculó el sync con los pagos reales (Metabase).
+-- Nunca toca una cuota ya pagada al partner: solo crea, actualiza o borra pendientes.
+create or replace function public.sync_premios(p_cuentas text[], p_cuotas jsonb) returns void
+language plpgsql security definer set search_path = public as $$
+begin
+  insert into public.premios (cuenta_id, partner_id, cuota, periodo, monto, estado, comentario)
+  select x.cuenta_id, c.partner_id, x.cuota, x.periodo, x.monto, 'pendiente', x.comentario
+    from jsonb_to_recordset(p_cuotas) as x(cuenta_id text, cuota smallint, periodo date, monto numeric, comentario text)
+    join public.cuentas c on c.hubspot_deal_id = x.cuenta_id
+  on conflict (cuenta_id, cuota) do update
+    set periodo = excluded.periodo, monto = excluded.monto, comentario = excluded.comentario, estado = 'pendiente'
+    where public.premios.estado <> 'pagado';
+  -- Cuotas no pagadas de estas cuentas que ya no corresponden (ej. pago reembolsado).
+  delete from public.premios pr
+   where pr.cuenta_id = any(p_cuentas) and pr.estado <> 'pagado'
+     and not exists (select 1 from jsonb_to_recordset(p_cuotas) as x(cuenta_id text, cuota smallint)
+                      where x.cuenta_id = pr.cuenta_id and x.cuota = pr.cuota);
+end $$;
+revoke all on function public.sync_premios(text[], jsonb) from public, anon, authenticated;
+
 -- Limpieza que corre el sync después de actualizar cuentas y premios.
 create or replace function public.post_sync(p_corrida timestamptz) returns void
 language plpgsql security definer set search_path = public as $$
@@ -161,6 +181,7 @@ revoke all on function public.post_sync(timestamptz) from public, anon, authenti
 do $$ begin
   if exists (select 1 from pg_roles where rolname = 'service_role') then
     grant execute on function public.post_sync(timestamptz) to service_role;
+    grant execute on function public.sync_premios(text[], jsonb) to service_role;
   end if;
 end $$;
 

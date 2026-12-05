@@ -315,7 +315,8 @@
           el("td", { text: mes(p.periodo) }),
           el("td", { class: "r num", text: plata(p.monto) }),
           el("td", {}, badgePremio(p)),
-          el("td", { class: "num", text: p.fecha_pago ? "Pagado el " + fecha(p.fecha_pago) : "" }))));
+          el("td", {}, p.fecha_pago ? el("div", { class: "num", text: "Pagado el " + fecha(p.fecha_pago) }) : null,
+            p.comentario ? el("div", { class: "muted", text: p.comentario }) : null))));
       }
       const sel = el("select", { class: "input", "aria-label": "Filtrar premios", onchange: (e) => { st.filtroPremio = e.target.value; pintar(); } },
         [["todos", "Todos"], ["a_cobrar", "A cobrar"], ["proximo", "Próximos"], ["pagado", "Pagados"], ["cancelado", "Cancelados"]]
@@ -323,13 +324,14 @@
       return el("section", { class: "panel" },
         el("div", { class: "panel-head" }, el("h3", { text: "Premios por cuenta" }), el("div", { class: "spacer" }), sel),
         tabla([{ t: "Cuota" }, { t: "Mes" }, { t: "Monto", r: true }, { t: "Estado" }, { t: "" }], filas,
-          "No hay premios para mostrar. Cada cuenta que pasa a cliente con tu código suma 5 cuotas de premio."),
+          "Todavía no hay premios. Cada cliente con tu código suma una cuota por cada uno de sus primeros 5 meses pagados."),
         el("div", { class: "totales" },
           el("span", {}, "Cobrado: ", el("b", { text: plata(suma(pagados)) })),
           el("span", {}, "A cobrar: ", el("b", { text: plata(suma(aCobrar)) })),
           el("span", {}, "Próximos: ", el("b", { text: plata(suma(proximos)) }))),
         el("div", { class: "panel-body" }, el("p", { class: "help", style: "margin:0",
-          text: "“A cobrar” son cuotas ya devengadas: para cobrarlas, subí tu factura en la pestaña Facturas. Si una cuenta se da de baja, las cuotas posteriores se cancelan." +
+          text: "Cada cuota es lo que tu cliente pagó ese mes (con IVA). Si el cliente empezó después del día 15, ese primer pago proporcional se suma a la cuota 1. " +
+            "Las cuotas aparecen a medida que el cliente paga; si no paga un mes, no cuenta. Para cobrar las cuotas “A cobrar”, subí tu factura en la pestaña Facturas." +
             (montosFaltantes ? " Los montos en “—” todavía están a definir." : "") })));
     }
 
@@ -464,7 +466,7 @@
             el("td", { class: "muted", text: `Cuota ${p.cuota}/5` }),
             el("td", { text: mes(p.periodo) }),
             el("td", { class: "r" }, monto),
-            el("td", {}, badgePremio(p))));
+            el("td", {}, badgePremio(p), p.comentario ? el("div", { class: "muted", text: p.comentario }) : null)));
         });
       }
       const btnPagar = el("button", { class: "btn btn-primary btn-sm", onclick: async () => {
