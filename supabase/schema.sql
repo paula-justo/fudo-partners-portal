@@ -172,6 +172,15 @@ grant select, insert, update, delete on all tables in schema public to authentic
 grant usage, select on all sequences in schema public to authenticated;
 grant execute on function public.es_admin() to authenticated;
 grant execute on function public.mi_partner_id() to authenticated;
+-- El sync (GitHub Action) entra como service_role: necesita acceso completo.
+do $$ begin
+  if exists (select 1 from pg_roles where rolname = 'service_role') then
+    grant usage on schema public to service_role;
+    grant all on all tables in schema public to service_role;
+    grant all on all sequences in schema public to service_role;
+    grant execute on all functions in schema public to service_role;
+  end if;
+end $$;
 
 -- ---------- Seguridad (Row Level Security) ----------------------------
 -- Cada partner ve SOLO lo suyo. Los admins ven y editan todo.
