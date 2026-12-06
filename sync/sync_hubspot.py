@@ -521,7 +521,8 @@ def correr():
             sb.upsert("codigos_sin_partner", filas, "codigo_key")
 
         sb.insert("sync_log", [{"ok": True, "cuentas": len(cuentas), "invitaciones": invitaciones,
-                                "detalle": f"{len(deals)} deals · {len(sin_partner)} códigos sin partner"}])
+                                "detalle": f"{len(deals)} deals · {len(premios)} cuotas de premio · "
+                                           f"{len(sin_partner)} códigos sin partner"}])
         print("Listo ✔")
     except Exception as e:  # dejamos registro del error y fallamos el job
         try:
