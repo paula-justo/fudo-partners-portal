@@ -1,6 +1,6 @@
 # Fudo Partners Portal
 
-Portal donde cada partner entra con su **email y contraseña** y ve:
+Portal donde cada partner entra con su **email y contraseña** y ve (por ahora **solo Argentina**; se cambia en `PAISES` de `sync/sync_hubspot.py`):
 
 - **Mis cuentas**: los negocios que se registraron con su código promo (estado, alta, plan, país).
 - **Premios**: las 5 cuotas por cada cuenta que pasa a cliente (pagadas, a cobrar, próximas, canceladas).

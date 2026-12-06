@@ -3,7 +3,7 @@ Sync del Portal de Partners.
 
 Qué hace en cada corrida:
   1. Invita por mail a los partners nuevos (los que cargó un admin y todavía no tienen usuario).
-  2. Trae de HubSpot todos los deals con un código promo "partner".
+  2. Trae de HubSpot todos los deals con un código promo "partner" de los países en PAISES.
   3. Asigna cada deal a su partner según el código y actualiza la tabla `cuentas`.
   4. Toma lo que pagó cada cuenta cliente y arma sus 5 cuotas de premio (regla en
      `cuotas_de_premio`). Los pagos salen de la tabla `pagos_clientes`, que un admin carga
@@ -31,6 +31,8 @@ import requests
 
 HUBSPOT = "https://api.hubapi.com"
 CANT_CUOTAS = 5
+# Países incluidos en el portal (valor de "País/Región" en HubSpot). Por ahora solo Argentina.
+PAISES = ["Argentina"]
 DIA_CORTE = 15          # primer pago que arranca después de este día → se suma a la cuota 1
 METABASE_DB = 4         # "Fudata Clickhouse"
 CUENTAS_POR_CONSULTA = 250
@@ -161,6 +163,7 @@ WITH pagos AS (
   FROM fudata_v2.account_payments_fact AS p FINAL
   JOIN fudata_v2.accounts AS a FINAL ON a.account_key = p.account_key
   WHERE a.account_id IN ({ids})
+    AND a.country_normalized IN ({paises})
     AND p.status = 'APPROVED'
     AND p.account_payment_type IN ('regular', 'bank_transfer')
     AND toFloat64(p.amount_after_discount_local) > 0
@@ -260,6 +263,7 @@ class HubSpot:
                 "filterGroups": [{"filters": [
                     {"propertyName": "codigo_promocional", "operator": "CONTAINS_TOKEN", "value": "partner*"},
                     {"propertyName": "hs_object_id", "operator": "GT", "value": ultimo_id},
+                    {"propertyName": "pais_region", "operator": "IN", "values": PAISES},
                 ]}],
                 "sorts": [{"propertyName": "hs_object_id", "direction": "ASCENDING"}],
                 "properties": DEAL_PROPS,
@@ -296,7 +300,8 @@ class Metabase:
         ids = sorted({int(x) for x in account_ids})
         for i in range(0, len(ids), CUENTAS_POR_CONSULTA):
             lote = ",".join(str(x) for x in ids[i:i + CUENTAS_POR_CONSULTA])  # solo enteros: sin riesgo de inyección
-            for acc, mes, dia, monto in self.sql(SQL_MESES_PAGADOS.format(ids=lote, max_meses=CANT_CUOTAS + 1)):
+            for acc, mes, dia, monto in self.sql(SQL_MESES_PAGADOS.format(ids=lote, max_meses=CANT_CUOTAS + 1,
+                                                                paises=",".join("'" + p.replace("'", "") + "'" for p in PAISES))):
                 out.setdefault(int(acc), []).append({"mes": str(mes)[:10], "dia_inicio": int(dia), "monto": float(monto)})
         return out
 
