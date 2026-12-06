@@ -519,9 +519,10 @@
           msg.replaceChildren(el("div", { class: "msg", text: "Leyendo " + f.name + "…" }));
           try {
             const filas = parsearCsvPagos(await f.text());
-            const ids = new Set(cuentas.map((c) => String(c.fudo_account_id || "").split(".")[0]).filter(Boolean));
-            const nuestras = filas.filter((r) => ids.has(String(r.account_id)));
-            if (!nuestras.length) throw new Error(`El archivo tiene ${filas.length} filas pero ninguna es de una cuenta de partner.`);
+            if (!filas.length) throw new Error("El archivo no tiene filas.");
+            // Se guardan todas las cuentas del archivo: así, cuando se carga un partner nuevo,
+            // sus premios salen en el próximo sync sin tener que volver a subir el CSV.
+            const nuestras = filas;
             // Tandas de ~1000 filas que nunca parten una cuenta (cada tanda reemplaza los meses de sus cuentas).
             nuestras.sort((a, b) => a.account_id - b.account_id || a.mes.localeCompare(b.mes));
             const tandas = []; let actual = [];
@@ -532,7 +533,8 @@
             }
             if (actual.length) tandas.push(actual);
             let total = 0;
-            for (const t of tandas) {
+            for (const [n, t] of tandas.entries()) {
+              msg.replaceChildren(el("div", { class: "msg", text: `Subiendo… ${Math.round((n / tandas.length) * 100)}%` }));
               const { data, error } = await sb.rpc("cargar_pagos", { p_filas: t });
               if (error) throw error;
               total += data || 0;
@@ -540,8 +542,8 @@
             pagosInfo = { n: pagosInfo.n + total, ultima: new Date().toISOString() };
             ultimaCarga.textContent = "Última carga: " + new Date(pagosInfo.ultima).toLocaleString("es-AR", FMT_FECHA_HORA);
             msg.replaceChildren(el("div", { class: "msg msg-ok",
-              text: `Listo: ${pl(nuestras.length, "mes de pago", "meses de pago")} de ${pl(new Set(nuestras.map((r) => r.account_id)).size, "cuenta de partner", "cuentas de partners")} ` +
-                `(de ${fmtNum.format(filas.length)} filas del archivo). Las cuotas se recalculan en el próximo sync (cada 2 h) o corrélo a mano en GitHub → Actions.` }));
+              text: `Listo: ${pl(nuestras.length, "mes de pago", "meses de pago")} de ${pl(new Set(nuestras.map((r) => r.account_id)).size, "cuenta", "cuentas")}. ` +
+                `Las cuotas de los partners se recalculan en el próximo sync (cada 2 h) o corrélo a mano en GitHub → Actions.` }));
           } catch (err) {
             console.error(err);
             msg.replaceChildren(el("div", { class: "msg msg-error", text: "No se pudo cargar: " + (err.message || err) }));
@@ -551,7 +553,7 @@
         el("div", { class: "panel-head" }, el("h3", { text: "Pagos de los clientes (Metabase)" }), el("div", { class: "spacer" }),
           ultimaCarga, input, el("button", { class: "btn btn-primary btn-sm", onclick: () => input.click() }, "Cargar CSV de pagos")),
         el("div", { class: "panel-body" }, msg, el("p", { class: "help", style: "margin:0",
-          text: "Una vez por mes: subí el CSV de pagos (columnas account_id, mes, dia_inicio, monto). Con eso se calculan las cuotas de cada partner. Se guardan solo las cuentas de partners." })));
+          text: "Una vez por mes: subí el CSV de la question 5500 de Metabase (columnas account_id, mes, dia_inicio, monto). Con eso se calculan las cuotas de cada partner." })));
     }
 
     // ---- Facturas ----
