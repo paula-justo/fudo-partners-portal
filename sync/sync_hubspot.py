@@ -313,6 +313,10 @@ def id_fudo(valor) -> int | None:
         return None
 
 
+class LimiteDeMails(Exception):
+    pass
+
+
 class Supabase:
     def __init__(self, url: str, service_key: str):
         self.url = url.rstrip("/")
@@ -377,6 +381,8 @@ class Supabase:
             return r.json()["id"]
         if r.status_code == 422:  # ya existe: lo buscamos
             return self.buscar_usuario(email)
+        if r.status_code == 429:  # límite de mails por hora: se reintenta en la próxima corrida
+            raise LimiteDeMails()
         raise RuntimeError(f"Invitación a {email} falló: {r.status_code} {r.text[:300]}")
 
     def buscar_usuario(self, email):
@@ -400,7 +406,11 @@ def invitar_pendientes(sb: Supabase, portal_url: str) -> int:
     pendientes = sb.select("partners", "select=id,email&user_id=is.null&activo=is.true")
     n = 0
     for p in pendientes:
-        uid = sb.invitar(p["email"], portal_url)
+        try:
+            uid = sb.invitar(p["email"], portal_url)
+        except LimiteDeMails:
+            print(f"  límite de mails alcanzado: quedan {len(pendientes) - n} invitaciones para la próxima corrida")
+            break
         if uid:
             sb.update("partners", f"id=eq.{p['id']}",
                       {"user_id": uid, "invitado_en": datetime.now(timezone.utc).isoformat()})
