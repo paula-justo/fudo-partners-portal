@@ -36,7 +36,8 @@ from datetime import date, datetime, timezone
 import requests
 
 HUBSPOT = "https://api.hubapi.com"
-CANT_CUOTAS = 5
+CANT_CUOTAS = 5          # máximo de cuotas (tipo "partner")
+CUOTAS_POR_TIPO = {"partner": 5, "afiliado": 3, "seguimiento": 0}
 # Países incluidos en el portal (valor de "País/Región" en HubSpot). Por ahora solo Argentina.
 PAISES = ["Argentina"]
 DIA_CORTE = 15          # primer pago que arranca después de este día → se suma a la cuota 1
@@ -142,7 +143,7 @@ def sumar_meses(d: date, n: int) -> date:
     return date(d.year + m // 12, m % 12 + 1, 1)
 
 
-def cuotas_de_premio(cuenta: dict, meses_pagados: list[dict]) -> list[dict]:
+def cuotas_de_premio(cuenta: dict, meses_pagados: list[dict], max_cuotas: int = CANT_CUOTAS) -> list[dict]:
     """Regla de premios (definida por Paula, dic-2026):
 
     - Cada cuota = un mes que el cliente efectivamente pagó (pagos aprobados, con IVA y
@@ -151,10 +152,11 @@ def cuotas_de_premio(cuenta: dict, meses_pagados: list[dict]) -> list[dict]:
       Si arranca después del 15 (pago proporcional), ese monto se suma a la cuota 1,
       que pasa a ser el primer mes completo. Así el partner cobra 5 meses enteros + el proporcional.
     - Pagos trimestrales/semestrales/anuales vienen ya repartidos por mes desde la consulta.
+    - Cantidad de cuotas según el tipo: partner 5, afiliado 3, seguimiento 0.
 
     meses_pagados: [{"mes": "2026-11-01", "dia_inicio": 19, "monto": 34770.0}, ...]
     """
-    if cuenta["estado"] not in ("cliente", "baja") or not meses_pagados:
+    if cuenta["estado"] not in ("cliente", "baja") or not meses_pagados or max_cuotas <= 0:
         return []
     meses = sorted(meses_pagados, key=lambda m: m["mes"])
     extra, extra_mes = 0.0, None
@@ -162,7 +164,7 @@ def cuotas_de_premio(cuenta: dict, meses_pagados: list[dict]) -> list[dict]:
         extra, extra_mes = float(meses[0]["monto"]), meses[0]["mes"]
         meses = meses[1:]
     cuotas = []
-    for i, m in enumerate(meses[:CANT_CUOTAS]):
+    for i, m in enumerate(meses[:max_cuotas]):
         monto = float(m["monto"]) + (extra if i == 0 else 0.0)
         cuotas.append({
             "cuenta_id": cuenta["hubspot_deal_id"],
@@ -537,8 +539,8 @@ def correr():
         etapas = hs.etapas()
         deals = hs.deals_partner()
         print(f"  deals con código partner: {len(deals)}")
-        partners = sb.select("partners", "select=id,codigos,genera_premios")
-        sin_premios = {p["id"] for p in partners if p.get("genera_premios") is False}
+        partners = sb.select("partners", "select=id,codigos,tipo")
+        cuotas_partner = {p["id"]: CUOTAS_POR_TIPO.get(p.get("tipo") or "partner", CANT_CUOTAS) for p in partners}
         extra = sorted({k for p in partners for k in (p.get("codigos") or []) if "partner" not in k.lower()})
         if extra:
             vistos = {str(d["id"]) for d in deals}
@@ -562,9 +564,10 @@ def correr():
         print(f"  fuente de pagos: {'API de Metabase' if mb else 'tabla pagos_clientes (CSV cargado en el portal)'}")
         con_premio = [c for c in cuentas if c["estado"] in ("cliente", "baja") and id_fudo(c.get("fudo_account_id"))]
         pagos = fuente.meses_pagados([id_fudo(c["fudo_account_id"]) for c in con_premio])
-        # Partners de solo seguimiento (genera_premios = false) no suman cuotas; sus pendientes se borran.
-        premios = [q for c in con_premio if c["partner_id"] not in sin_premios
-                   for q in cuotas_de_premio(c, pagos.get(id_fudo(c["fudo_account_id"]), []))]
+        # Cuotas según el tipo (partner 5, afiliado 3, seguimiento 0); las que sobran y no están pagadas se borran.
+        premios = [q for c in con_premio
+                   for q in cuotas_de_premio(c, pagos.get(id_fudo(c["fudo_account_id"]), []),
+                                             cuotas_partner.get(c["partner_id"], CANT_CUOTAS))]
         print(f"  cuentas cliente con ID Fudo: {len(con_premio)} · con pagos: {len(pagos)} · cuotas: {len(premios)}")
         sb.rpc("sync_premios", {"p_cuentas": [c["hubspot_deal_id"] for c in con_premio], "p_cuotas": premios})
         # Cancela cuotas post-baja, limpia cuentas que dejaron de ser cliente

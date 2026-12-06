@@ -27,8 +27,13 @@ create table if not exists public.partners (
   creado_en     timestamptz not null default now()
 );
 
--- Partners que solo se siguen (ej. alianzas): ven sus cuentas pero no generan premios.
-alter table public.partners add column if not exists genera_premios boolean not null default true;
+-- Tipo de partner: define cuántas cuotas de premio genera cada cliente.
+--   partner = 5 meses · afiliado = 3 meses · seguimiento = 0 (solo se siguen sus cuentas, ej. alianzas)
+alter table public.partners add column if not exists tipo text not null default 'partner';
+alter table public.partners drop constraint if exists partners_tipo_check;
+alter table public.partners add constraint partners_tipo_check check (tipo in ('partner','afiliado','seguimiento'));
+alter table public.partners drop column if exists genera_premios;
+alter table public.partners add column genera_premios boolean generated always as (tipo <> 'seguimiento') stored;
 
 -- Cuentas (deals de HubSpot) vinculadas a un partner por su código promo.
 create table if not exists public.cuentas (

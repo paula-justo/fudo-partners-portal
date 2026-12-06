@@ -117,7 +117,7 @@ En **Project Settings → API** (o **Data API**) vas a ver:
 | **Cargar pagos del mes** (1 vez por mes, antes de pagar premios) | En Metabase abrí la question [5500](https://metabase.fu.do/question/5500) → **Descargar → .csv**. En el portal: **Premios a pagar → Cargar CSV de pagos**. Las cuotas aparecen en el próximo sync (o corrélo en GitHub → Actions). |
 | Ver cuánto debo a cada partner | **Consolidado**: cuentas, clientes, pagado, a cobrar y próximas por partner. |
 | Pedir la factura | **Consolidado → Pedir factura**: abre un mail armado en tu Gmail con el detalle por negocio. Lo revisás y lo enviás. |
-| Partner de solo seguimiento (ej. Casa Schettini) | **Partners → Editar** → destildar *Genera premios*: se ven sus cuentas pero no suma cuotas. |
+| Tipo de partner | **Partners → Editar → Tipo**: Partner (5 meses), Afiliado (3 meses) o Solo seguimiento (0). |
 | Pagar premios | **Premios a pagar** → tildar cuotas → *Marcar seleccionadas como pagadas*. El monto se puede corregir antes. |
 | Revisar facturas | **Facturas** → *Ver* → *Marcar pagada* (subiendo el comprobante) o *Rechazar* con el motivo. |
 | Nuevo partner / código | **Partners** → *+ Nuevo partner* o *Editar*. |
@@ -139,6 +139,7 @@ Sin esos secrets no se envía nada.
 ## Cómo se calculan los premios
 
 - **Cuentas**: salen de HubSpot (deals con código partner). El estado sale de la etapa del deal: “Cliente/Cierre ganado” → Cliente, “Baja” → Baja, “Perdido” → Perdida, el resto → En proceso.
+- **Cantidad de cuotas según el tipo de partner** (se elige en *Partners → Editar*): **Partner = 5 meses**, **Afiliado = 3 meses**, **Solo seguimiento = 0** (ej. Casa Schettini: se ven sus cuentas, no cobra premios). Cuando una cuenta cobró todas sus cuotas aparece como **Completo**.
 - **Cuotas**: solo para cuentas Cliente o Baja con *ID de cuenta Fudo* cargado en HubSpot. Cada cuota es **un mes que el cliente efectivamente pagó** (pagos `APPROVED` en Metabase; rechazados y reembolsados no cuentan), por el **monto pagado con IVA y con el descuento aplicado**.
 - **Primer mes**: si el primer pago arranca el **día 15 o antes**, es la cuota 1. Si arranca **después del 15**, ese pago proporcional **se suma a la cuota 1** (el primer mes completo). El partner cobra 5 meses enteros + el proporcional.
 - **Pagos trimestrales, semestrales o anuales** se reparten en partes iguales entre los meses que cubren.

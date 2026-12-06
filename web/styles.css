@@ -160,3 +160,5 @@ dialog .d-foot { padding: 14px 20px; border-top: 1px solid var(--linea); display
 }
 td .actions { flex-wrap: nowrap; }
 td .actions select.input { width: auto; min-width: 150px; padding: 5px 8px; }
+
+td.num, td.r { white-space: nowrap; }
