@@ -522,9 +522,18 @@
             const ids = new Set(cuentas.map((c) => String(c.fudo_account_id || "").split(".")[0]).filter(Boolean));
             const nuestras = filas.filter((r) => ids.has(String(r.account_id)));
             if (!nuestras.length) throw new Error(`El archivo tiene ${filas.length} filas pero ninguna es de una cuenta de partner.`);
+            // Tandas de ~1000 filas que nunca parten una cuenta (cada tanda reemplaza los meses de sus cuentas).
+            nuestras.sort((a, b) => a.account_id - b.account_id || a.mes.localeCompare(b.mes));
+            const tandas = []; let actual = [];
+            for (let i = 0; i < nuestras.length; i++) {
+              const cambiaCuenta = i > 0 && nuestras[i].account_id !== nuestras[i - 1].account_id;
+              if (actual.length >= 1000 && cambiaCuenta) { tandas.push(actual); actual = []; }
+              actual.push(nuestras[i]);
+            }
+            if (actual.length) tandas.push(actual);
             let total = 0;
-            for (let i = 0; i < nuestras.length; i += 1000) {
-              const { data, error } = await sb.rpc("cargar_pagos", { p_filas: nuestras.slice(i, i + 1000) });
+            for (const t of tandas) {
+              const { data, error } = await sb.rpc("cargar_pagos", { p_filas: t });
               if (error) throw error;
               total += data || 0;
             }

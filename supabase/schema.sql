@@ -185,6 +185,12 @@ begin
 end $$;
 revoke all on function public.cargar_pagos(jsonb) from public, anon;
 grant execute on function public.cargar_pagos(jsonb) to authenticated;
+grant select on public.pagos_clientes to authenticated;
+do $$ begin
+  if exists (select 1 from pg_roles where rolname = 'service_role') then
+    grant all on public.pagos_clientes to service_role;
+  end if;
+end $$;
 
 -- Limpieza que corre el sync después de actualizar cuentas y premios.
 create or replace function public.post_sync(p_corrida timestamptz) returns void
