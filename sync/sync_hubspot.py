@@ -64,6 +64,29 @@ def clave_codigo(codigo: str) -> str | None:
     return resto or None
 
 
+def solo_alfanum(codigo: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", (codigo or "").strip().lower())
+
+
+def clave_de_partner(codigo: str) -> str | None:
+    """Clave de un código cargado en un partner.
+    Con "partner" adentro → la parte después de "partner" ("PARTNER.GIUPPONE" → "giuppone").
+    Sin "partner" (ej. "CASASCHETTINI", "AFILIADO.AZZI") → el código completo sin signos."""
+    if "partner" in (codigo or "").lower():
+        return clave_codigo(codigo)
+    return solo_alfanum(codigo) or None
+
+
+def claves_candidatas(valor: str | None) -> list[str]:
+    """Todas las claves con las que un deal puede matchear a un partner."""
+    out = []
+    for parte in re.split(r"[;,]", valor or ""):
+        for k in (clave_codigo(parte), solo_alfanum(parte)):
+            if k and k not in out:
+                out.append(k)
+    return out
+
+
 def claves_de_campo(valor: str | None) -> list[str]:
     """Un deal puede tener varios códigos separados por ; o , ("planlitemx; partner.expertics")."""
     if not valor:
@@ -189,8 +212,7 @@ def armar_cuentas(deals: list[dict], partners: list[dict], etapas: dict) -> tupl
     partner_por_clave = {}
     for p in partners:
         for k in p.get("codigos") or []:
-            # Se acepta "giuppone" o el código completo "PARTNER.GIUPPONE".
-            kk = clave_codigo(k) or clave_codigo("partner" + k)
+            kk = clave_de_partner(k)
             if kk:
                 partner_por_clave[kk] = p["id"]
 
@@ -198,7 +220,8 @@ def armar_cuentas(deals: list[dict], partners: list[dict], etapas: dict) -> tupl
     for d in deals:
         props = d.get("properties", {})
         claves = claves_de_campo(props.get("codigo_promocional"))
-        partner_id = next((partner_por_clave[k] for k in claves if k in partner_por_clave), None)
+        candidatas = claves_candidatas(props.get("codigo_promocional"))
+        partner_id = next((partner_por_clave[k] for k in candidatas if k in partner_por_clave), None)
         if not partner_id:
             for k in claves:
                 s = sin_partner.setdefault(k, {"codigo_key": k, "ejemplo": props.get("codigo_promocional"), "cantidad": 0})
@@ -276,6 +299,30 @@ class HubSpot:
                 return deals
             ultimo_id = res[-1]["id"]
             time.sleep(0.3)  # el search de HubSpot admite ~5 req/s
+
+    def deals_por_codigos(self, codigos: list[str]) -> list[dict]:
+        """Deals con códigos que no dicen "partner" (ej. CASASCHETTINI, AFILIADO.AZZI).
+        Busca por las palabras del código; el match exacto se hace después en armar_cuentas."""
+        grupos = []
+        for c in codigos:
+            palabras = [w for w in re.split(r"[^a-z0-9]+", c.lower()) if w][:4]
+            if palabras:
+                grupos.append({"filters": [{"propertyName": "codigo_promocional", "operator": "CONTAINS_TOKEN", "value": w}
+                                           for w in palabras] + [{"propertyName": "pais_region", "operator": "IN", "values": PAISES}]})
+        deals = []
+        for i in range(0, len(grupos), 5):  # HubSpot admite hasta 5 grupos por búsqueda
+            despues = None
+            while True:
+                body = {"filterGroups": grupos[i:i + 5], "properties": DEAL_PROPS, "limit": 200}
+                if despues:
+                    body["after"] = despues
+                data = self._req("POST", "/crm/v3/objects/deals/search", json=body)
+                deals.extend(data.get("results", []))
+                despues = (data.get("paging") or {}).get("next", {}).get("after")
+                time.sleep(0.3)
+                if not despues:
+                    break
+        return deals
 
 
 class Metabase:
@@ -437,8 +484,14 @@ def correr():
         etapas = hs.etapas()
         deals = hs.deals_partner()
         print(f"  deals con código partner: {len(deals)}")
-
         partners = sb.select("partners", "select=id,codigos")
+        extra = sorted({k for p in partners for k in (p.get("codigos") or []) if "partner" not in k.lower()})
+        if extra:
+            vistos = {str(d["id"]) for d in deals}
+            otros = [d for d in hs.deals_por_codigos(extra) if str(d["id"]) not in vistos]
+            deals += otros
+            print(f"  deals con otros códigos ({', '.join(extra)}): {len(otros)}")
+
         cuentas, sin_partner = armar_cuentas(deals, partners, etapas)
         print(f"  cuentas asignadas: {len(cuentas)} · códigos sin partner: {len(sin_partner)}")
 

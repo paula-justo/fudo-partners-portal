@@ -4,6 +4,9 @@ on:
   schedule:
     - cron: "0 */2 * * *"   # cada 2 horas (UTC)
   workflow_dispatch:         # botón "Run workflow" para correrlo a mano
+  push:                      # y cada vez que cambia el código del sync
+    branches: [main]
+    paths: ["sync/**", ".github/workflows/sync.yml"]
 
 jobs:
   sync:

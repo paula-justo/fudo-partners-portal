@@ -51,13 +51,15 @@
   const pl = (n, uno, varios) => `${fmtNum.format(n)} ${n === 1 ? uno : varios}`;
   const norm = (s) => (s || "").toString().normalize("NFD").replace(/[̀-ͯ]/g, "").toLowerCase();
 
-  // Misma normalización que el sync: "PARTNER.GIUPPONE" / "fudo.partner-giuppone" / "giuppone" → "giuppone"
+  // Misma regla que el sync: con "partner" → lo que sigue ("FUDO.PARTNER-GIUPPONE" → "giuppone");
+  // sin "partner" → el código completo sin signos ("AFILIADO.AZZI" → "afiliadoazzi").
   function claveCodigo(c) {
     c = (c || "").trim().toLowerCase();
     const m = c.match(/partner(.*)$/);
     const r = (m ? m[1] : c).replace(/[^a-z0-9]/g, "");
     return r || null;
   }
+  const limpiarCodigo = (c) => (c || "").trim().toUpperCase().replace(/\s+/g, "");
 
   function toast(msg, ms = 2800) {
     const t = document.getElementById("toast");
@@ -284,7 +286,7 @@
     const freq = {};
     cuentas.forEach((c) => { const k = (c.codigo || "").toUpperCase().trim(); if (k) freq[k] = (freq[k] || 0) + 1; });
     let codigos = Object.entries(freq).sort((a, b) => b[1] - a[1]).map(([k]) => k).slice(0, 3);
-    if (!codigos.length) codigos = (partner.codigos || []).map((k) => "PARTNER." + k.toUpperCase());
+    if (!codigos.length) codigos = (partner.codigos || []).map((k) => k.toUpperCase());
 
     const suma = (arr) => arr.reduce((s, p) => s + (+p.monto || 0), 0);
     const pagados = premios.filter((p) => estadoPremio(p) === "pagado");
@@ -641,7 +643,7 @@
           el("td", { class: "r num", text: s.cantidad }),
           el("td", {}, el("div", { class: "actions" }, selP, el("button", { class: "btn btn-sm", onclick: async () => {
             const p = partners.find((x) => x.id === selP.value); if (!p) return toast("Elegí un partner");
-            const cods = [...new Set([...(p.codigos || []), s.codigo_key])];
+            const cods = [...new Set([...(p.codigos || []), limpiarCodigo(s.ejemplo || "PARTNER." + s.codigo_key)])];
             const { error } = await sb.from("partners").update({ codigos: cods }).eq("id", p.id);
             if (error) return toast("No se pudo asignar");
             p.codigos = cods; sinPartner = sinPartner.filter((x) => x !== s); toast(`Código asignado a ${p.nombre}. Se refleja en el próximo sync.`); pintar();
@@ -671,12 +673,13 @@
         msg.replaceChildren();
         const fila = {
           nombre: nombre.value.trim(), pais: pais.value, activo: activo.checked,
-          codigos: [...new Set(cods.value.split(/[,;\s]+/).map(claveCodigo).filter(Boolean))],
+          codigos: [...new Set(cods.value.split(/[,;]+/).map(limpiarCodigo).filter((c) => claveCodigo(c)))],
         };
         if (esNuevo || !p.user_id) fila.email = email.value.trim().toLowerCase();
         if (!fila.nombre || (fila.email !== undefined && !/^\S+@\S+\.\S+$/.test(fila.email))) return msg.replaceChildren(el("div", { class: "msg msg-error", text: "Completá nombre y un email válido." }));
         if (!fila.codigos.length) return msg.replaceChildren(el("div", { class: "msg msg-error", text: "Cargá al menos un código." }));
-        const otro = partners.find((x) => x.id !== p.id && (x.codigos || []).some((k) => fila.codigos.includes(k)));
+        const claves = fila.codigos.map(claveCodigo);
+        const otro = partners.find((x) => x.id !== p.id && (x.codigos || []).some((k) => claves.includes(claveCodigo(k))));
         if (otro) return msg.replaceChildren(el("div", { class: "msg msg-error", text: `Ese código ya es de ${otro.nombre}.` }));
         ok.disabled = true;
         const r = esNuevo ? await sb.from("partners").insert(fila).select().single() : await sb.from("partners").update(fila).eq("id", p.id).select().single();
@@ -691,7 +694,7 @@
         el("div", { class: "field" }, el("label", { for: "pe", text: "Email (con este entra al portal)" }), email),
         el("div", { class: "field" }, el("label", { for: "pp", text: "País" }), pais),
         el("div", { class: "field" }, el("label", { for: "pc", text: "Códigos promo (separados por coma)" }), cods,
-          el("p", { class: "help", text: "Da igual el formato: PARTNER.GIUPPONE, partner-giuppone y FUDO.PARTNER-GIUPPONE son el mismo código." })),
+          el("p", { class: "help", text: "Escribilos como están en HubSpot. PARTNER.GIUPPONE, partner-giuppone y FUDO.PARTNER-GIUPPONE cuentan como el mismo código. También se aceptan códigos sin \"partner\" (ej. CASASCHETTINI)." })),
         el("label", { style: "display:flex;gap:8px;align-items:center" }, activo, "Activo (puede entrar al portal)")],
         [el("button", { class: "btn", onclick: () => d.close() }, "Cancelar"), ok]);
     }
