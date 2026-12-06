@@ -21,7 +21,7 @@ Supabase (base + login + archivos)  ◄──── web/ (portal, publicado en G
 - **Vínculo cuenta → partner**: por el campo `codigo_promocional` del deal. Da igual cómo esté escrito:
   `PARTNER.GIUPPONE`, `partner-giuppone`, `FUDO.PARTNER-GIUPPONE` → clave `giuppone`.
   Si un partner usa dos códigos distintos (ej. `giuppone` y `alejogiuppone`), se le cargan los dos.
-- **Premios**: salen de lo que **cada cliente pagó de verdad**, según Metabase (`fudata_v2.account_payments_fact`). Ver la regla en *Cómo se calculan los premios*.
+- **Premios**: salen de lo que **cada cliente pagó de verdad**, según Metabase. Como la API de Metabase no es accesible desde afuera de la red de Fudo, una vez por mes un admin descarga el CSV de la question [5500](https://metabase.fu.do/question/5500) y lo sube en el portal (*Premios a pagar → Cargar CSV de pagos*). Ver la regla en *Cómo se calculan los premios*.
 - **Altas de partners**: el admin crea el partner en el portal → en el próximo sync le llega un mail para elegir su contraseña.
 
 ---
@@ -97,8 +97,7 @@ En **Project Settings → API** (o **Data API**) vas a ver:
      - `SUPABASE_SERVICE_KEY` → la **service_role** key
    - Pestaña **Variables** → **New repository variable**:
      - `PORTAL_URL` → la URL del Paso 7 (con la `/` final)
-     - `METABASE_URL` → la URL de Metabase de Fudo (sin `/` al final)
-   - Y un cuarto secret: `METABASE_API_KEY` → una API key de Metabase (**Admin → Settings → Authentication → API keys**) asignada a un grupo con permiso de SQL sobre la base *Fudata Clickhouse*.
+   - (`METABASE_URL` y `METABASE_API_KEY` son opcionales: solo sirven si algún día la API de Metabase se habilita desde afuera.)
 3. **Actions** → *Sync HubSpot → Portal de Partners* → **Run workflow**. Tarda 1–2 minutos.
 4. Desde ahí corre solo cada 2 horas.
 
@@ -115,6 +114,7 @@ En **Project Settings → API** (o **Data API**) vas a ver:
 
 | Tarea | Dónde |
 |---|---|
+| **Cargar pagos del mes** (1 vez por mes, antes de pagar premios) | En Metabase abrí la question [5500](https://metabase.fu.do/question/5500) → **Descargar → .csv**. En el portal: **Premios a pagar → Cargar CSV de pagos**. Las cuotas aparecen en el próximo sync (o corrélo en GitHub → Actions). |
 | Pagar premios | **Premios a pagar** → tildar cuotas → *Marcar seleccionadas como pagadas*. El monto se puede corregir antes. |
 | Revisar facturas | **Facturas** → *Ver* → *Marcar pagada* (subiendo el comprobante) o *Rechazar* con el motivo. |
 | Nuevo partner / código | **Partners** → *+ Nuevo partner* o *Editar*. |

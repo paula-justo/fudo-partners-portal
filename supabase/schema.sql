@@ -86,6 +86,17 @@ create table if not exists public.codigos_sin_partner (
   actualizado_en  timestamptz not null default now()
 );
 
+-- Pagos de los clientes (sale de Metabase; lo carga un admin con un CSV desde el portal).
+-- Un registro por cuenta Fudo y mes pagado. Con esto el sync arma las cuotas de premio.
+create table if not exists public.pagos_clientes (
+  account_id  bigint not null,
+  mes         date not null,
+  dia_inicio  smallint not null,
+  monto       numeric not null,
+  cargado_en  timestamptz not null default now(),
+  primary key (account_id, mes)
+);
+
 -- Registro de cada corrida del sync.
 create table if not exists public.sync_log (
   id            bigint generated always as identity primary key,
@@ -156,6 +167,24 @@ begin
                       where x.cuenta_id = pr.cuenta_id and x.cuota = pr.cuota);
 end $$;
 revoke all on function public.sync_premios(text[], jsonb) from public, anon, authenticated;
+
+-- Carga del CSV de pagos (solo admins). Reemplaza los meses de las cuentas que vienen en el archivo.
+create or replace function public.cargar_pagos(p_filas jsonb) returns int
+language plpgsql security definer set search_path = public as $$
+declare n int;
+begin
+  if not public.es_admin() then raise exception 'Solo un admin puede cargar pagos'; end if;
+  delete from public.pagos_clientes pc
+   where pc.account_id in (select distinct (x->>'account_id')::bigint from jsonb_array_elements(p_filas) x);
+  insert into public.pagos_clientes (account_id, mes, dia_inicio, monto)
+  select (x->>'account_id')::bigint, (x->>'mes')::date, (x->>'dia_inicio')::smallint, (x->>'monto')::numeric
+    from jsonb_array_elements(p_filas) x
+  on conflict (account_id, mes) do update set dia_inicio = excluded.dia_inicio, monto = excluded.monto, cargado_en = now();
+  get diagnostics n = row_count;
+  return n;
+end $$;
+revoke all on function public.cargar_pagos(jsonb) from public, anon;
+grant execute on function public.cargar_pagos(jsonb) to authenticated;
 
 -- Limpieza que corre el sync después de actualizar cuentas y premios.
 create or replace function public.post_sync(p_corrida timestamptz) returns void
@@ -252,6 +281,11 @@ create policy facturas_admin_del on public.facturas for delete to authenticated
 
 drop policy if exists codigos_admin on public.codigos_sin_partner;
 create policy codigos_admin on public.codigos_sin_partner for select to authenticated
+  using (public.es_admin());
+
+alter table public.pagos_clientes enable row level security;
+drop policy if exists pagos_admin on public.pagos_clientes;
+create policy pagos_admin on public.pagos_clientes for select to authenticated
   using (public.es_admin());
 
 drop policy if exists sync_log_admin on public.sync_log;

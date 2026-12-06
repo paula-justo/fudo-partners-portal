@@ -5,8 +5,10 @@ Qué hace en cada corrida:
   1. Invita por mail a los partners nuevos (los que cargó un admin y todavía no tienen usuario).
   2. Trae de HubSpot todos los deals con un código promo "partner".
   3. Asigna cada deal a su partner según el código y actualiza la tabla `cuentas`.
-  4. Trae de Metabase lo que pagó cada cuenta cliente y arma sus 5 cuotas de premio
-     (ver regla en `cuotas_de_premio`). Las cuotas ya pagadas al partner no se tocan nunca.
+  4. Toma lo que pagó cada cuenta cliente y arma sus 5 cuotas de premio (regla en
+     `cuotas_de_premio`). Los pagos salen de la tabla `pagos_clientes`, que un admin carga
+     con el CSV de Metabase desde el portal (o de la API de Metabase si algún día se habilita).
+     Las cuotas ya pagadas al partner no se tocan nunca.
   5. Deja registrados los códigos que no son de ningún partner (para asignarlos desde el admin).
 
 Variables de entorno (en GitHub → Settings → Secrets and variables → Actions):
@@ -14,8 +16,8 @@ Variables de entorno (en GitHub → Settings → Secrets and variables → Actio
   SUPABASE_URL           https://xxxx.supabase.co
   SUPABASE_SERVICE_KEY   secret key de Supabase (sb_secret_... o la service_role vieja) — ¡secreta!
   PORTAL_URL             URL pública del portal (para el link de la invitación)
-  METABASE_URL           https://... (la URL de Metabase de Fudo)
-  METABASE_API_KEY       API key de Metabase con permiso de SQL sobre la base 4 — ¡secreta!
+  METABASE_URL           (opcional) URL de Metabase, solo si la API es accesible desde afuera
+  METABASE_API_KEY       (opcional) API key de Metabase — ¡secreta!
 """
 from __future__ import annotations
 
@@ -337,6 +339,25 @@ class Supabase:
     def delete(self, tabla, filtro):
         self._r("DELETE", f"/rest/v1/{tabla}?{filtro}", headers={"Prefer": "return=minimal"})
 
+    def meses_pagados(self, account_ids: list[int]) -> dict[int, list[dict]]:
+        """Lee la tabla pagos_clientes (cargada por CSV) con el mismo formato que Metabase.meses_pagados."""
+        pedidos = {int(x) for x in account_ids}
+        out: dict[int, list[dict]] = {}
+        desde = 0
+        while True:
+            filas = self._r("GET", f"/rest/v1/pagos_clientes?select=account_id,mes,dia_inicio,monto"
+                                   f"&order=account_id,mes&limit=1000&offset={desde}")
+            for f in filas:
+                acc = int(f["account_id"])
+                if acc in pedidos:
+                    out.setdefault(acc, []).append({"mes": str(f["mes"])[:10], "dia_inicio": int(f["dia_inicio"]),
+                                                    "monto": float(f["monto"])})
+            if len(filas) < 1000:
+                break
+            desde += 1000
+        # Igual que en Metabase: solo los primeros meses pagados de cada cuenta.
+        return {k: sorted(v, key=lambda m: m["mes"])[:CANT_CUOTAS + 1] for k, v in out.items()}
+
     def rpc(self, funcion, args):
         return self._r("POST", f"/rest/v1/rpc/{funcion}", json=args)
 
@@ -415,14 +436,13 @@ def correr():
             c["actualizado_en"] = corrida
         sb.upsert("cuentas", cuentas, "hubspot_deal_id")
         print("4) Premios (pagos de los clientes)")
-        if mb is None:
-            print("  Metabase no configurado: no se recalculan premios en esta corrida.")
-        else:
-            con_premio = [c for c in cuentas if c["estado"] in ("cliente", "baja") and id_fudo(c.get("fudo_account_id"))]
-            pagos = mb.meses_pagados([id_fudo(c["fudo_account_id"]) for c in con_premio])
-            premios = [q for c in con_premio for q in cuotas_de_premio(c, pagos.get(id_fudo(c["fudo_account_id"]), []))]
-            print(f"  cuentas cliente con ID Fudo: {len(con_premio)} · con pagos: {len(pagos)} · cuotas: {len(premios)}")
-            sb.rpc("sync_premios", {"p_cuentas": [c["hubspot_deal_id"] for c in con_premio], "p_cuotas": premios})
+        fuente = mb if mb is not None else sb
+        print(f"  fuente de pagos: {'API de Metabase' if mb else 'tabla pagos_clientes (CSV cargado en el portal)'}")
+        con_premio = [c for c in cuentas if c["estado"] in ("cliente", "baja") and id_fudo(c.get("fudo_account_id"))]
+        pagos = fuente.meses_pagados([id_fudo(c["fudo_account_id"]) for c in con_premio])
+        premios = [q for c in con_premio for q in cuotas_de_premio(c, pagos.get(id_fudo(c["fudo_account_id"]), []))]
+        print(f"  cuentas cliente con ID Fudo: {len(con_premio)} · con pagos: {len(pagos)} · cuotas: {len(premios)}")
+        sb.rpc("sync_premios", {"p_cuentas": [c["hubspot_deal_id"] for c in con_premio], "p_cuotas": premios})
         # Cancela cuotas post-baja, limpia cuentas que dejaron de ser cliente
         # y borra las que ya no vienen de HubSpot (si no tienen premios pagados).
         sb.rpc("post_sync", {"p_corrida": corrida})

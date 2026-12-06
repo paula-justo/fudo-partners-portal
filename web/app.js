@@ -105,6 +105,30 @@
 
   const slugArchivo = (n) => norm(n).replace(/[^a-z0-9.\-_]/g, "-").replace(/-+/g, "-").slice(-80);
 
+  // CSV de pagos: columnas account_id, mes (AAAA-MM-DD), dia_inicio, monto. Acepta "," o ";".
+  function parsearCsvPagos(texto) {
+    const lineas = texto.replace(/^\uFEFF/, "").split(/\r?\n/).filter((l) => l.trim());
+    if (lineas.length < 2) throw new Error("El archivo está vacío.");
+    const sep = (lineas[0].match(/;/g) || []).length > (lineas[0].match(/,/g) || []).length ? ";" : ",";
+    const partir = (l) => { const out = []; let cur = "", q = false;
+      for (const ch of l) { if (ch === '"') q = !q; else if (ch === sep && !q) { out.push(cur); cur = ""; } else cur += ch; }
+      out.push(cur); return out.map((x) => x.trim()); };
+    const cab = partir(lineas[0]).map((h) => norm(h).trim().replace(/[\s-]+/g, "_").replace(/[^a-z_]/g, ""));
+    const col = (n) => { const i = cab.indexOf(n); if (i < 0) throw new Error(`Falta la columna "${n}" en el archivo.`); return i; };
+    const [iA, iM, iD, iMo] = [col("account_id"), col("mes"), col("dia_inicio"), col("monto")];
+    const numero = (v) => { v = String(v).replace(/[^\d.,-]/g, "");
+      if (v.includes(",") && v.includes(".")) v = v.lastIndexOf(",") > v.lastIndexOf(".") ? v.replace(/\./g, "").replace(",", ".") : v.replace(/,/g, "");
+      else if (v.includes(",")) v = v.replace(",", ".");
+      return Number(v); };
+    return lineas.slice(1).map((l, n) => {
+      const c = partir(l);
+      const r = { account_id: parseInt(numero(c[iA]), 10), mes: String(c[iM]).slice(0, 10), dia_inicio: parseInt(numero(c[iD]), 10), monto: numero(c[iMo]) };
+      if (!r.account_id || !/^\d{4}-\d{2}-\d{2}$/.test(r.mes) || !(r.dia_inicio >= 1 && r.dia_inicio <= 31) || !isFinite(r.monto))
+        throw new Error(`Fila ${n + 2} con datos inválidos: ${l.slice(0, 80)}`);
+      return r;
+    });
+  }
+
   function validarArchivo(f) {
     if (!f) return "Elegí un archivo.";
     if (f.size > 10 * 1024 * 1024) return "El archivo supera los 10 MB.";
@@ -404,17 +428,19 @@
   async function vistaAdmin(session) {
     pantallaCarga();
     const st = { tab: "premios", filtroPartner: "", filtroFactura: "presentada", busqueda: "" };
-    let partners = [], pendientes = [], facturas = [], cuentas = [], sinPartner = [], logs = [];
+    let partners = [], pendientes = [], facturas = [], cuentas = [], sinPartner = [], logs = [], pagosInfo = { n: 0, ultima: null };
 
     async function cargar() {
       [partners, pendientes, facturas, cuentas, sinPartner, logs] = await Promise.all([
         traerTodo(() => sb.from("partners").select("*").order("nombre")),
         traerTodo(() => sb.from("premios").select("*, cuentas(nombre)").eq("estado", "pendiente").lte("periodo", mesActual()).order("periodo")),
         traerTodo(() => sb.from("facturas").select("*").order("creado_en", { ascending: false })),
-        traerTodo(() => sb.from("cuentas").select("hubspot_deal_id,partner_id,nombre,estado,fecha_creacion,fecha_alta,pais,codigo").order("fecha_creacion", { ascending: false })),
+        traerTodo(() => sb.from("cuentas").select("hubspot_deal_id,partner_id,nombre,estado,fecha_creacion,fecha_alta,pais,codigo,fudo_account_id").order("fecha_creacion", { ascending: false })),
         traerTodo(() => sb.from("codigos_sin_partner").select("*").order("cantidad", { ascending: false })),
         sb.from("sync_log").select("*").order("ejecutado_en", { ascending: false }).limit(20).then((r) => r.data || []),
       ]);
+      const ult = await sb.from("pagos_clientes").select("cargado_en", { count: "exact" }).order("cargado_en", { ascending: false }).limit(1);
+      pagosInfo = { n: ult.count || 0, ultima: ult.data?.[0]?.cargado_en || null };
     }
     try { await cargar(); } catch (e) { console.error(e); return toast("No se pudieron cargar los datos."); }
 
@@ -477,10 +503,46 @@
         if (error) return toast("No se pudo actualizar");
         pendientes = pendientes.filter((p) => !sel.has(p.id)); toast(`${ids.length} cuota(s) marcadas como pagadas ✔`); pintar();
       } }, "Marcar seleccionadas como pagadas");
-      return el("section", { class: "panel" },
+      return el("div", {}, panelCargaPagos(), el("section", { class: "panel" },
         el("div", { class: "panel-head" }, el("h3", { text: "Cuotas devengadas sin pagar" }), el("div", { class: "spacer" }),
           selectorPartner(st.filtroPartner, (v) => { st.filtroPartner = v; pintar(); }), btnPagar),
-        tabla([{ t: "" }, { t: "Cuenta" }, { t: "Cuota" }, { t: "Mes" }, { t: "Monto", r: true }, { t: "Estado" }], filas, "No hay cuotas pendientes de pago. 🎉"));
+        tabla([{ t: "" }, { t: "Cuenta" }, { t: "Cuota" }, { t: "Mes" }, { t: "Monto", r: true }, { t: "Estado" }], filas, "No hay cuotas pendientes de pago. 🎉")));
+    }
+
+    // ---- Carga del CSV de pagos (Metabase) ----
+    function panelCargaPagos() {
+      const msg = el("div");
+      const ultimaCarga = el("span", { class: "muted", text: pagosInfo.ultima ? `Última carga: ${new Date(pagosInfo.ultima).toLocaleString("es-AR", FMT_FECHA_HORA)}` : "Todavía no se cargó ningún archivo" });
+      const input = el("input", { type: "file", accept: ".csv,text/csv", id: "csv-pagos", style: "display:none",
+        onchange: async (e) => {
+          const f = e.target.files[0]; e.target.value = ""; if (!f) return;
+          msg.replaceChildren(el("div", { class: "msg", text: "Leyendo " + f.name + "…" }));
+          try {
+            const filas = parsearCsvPagos(await f.text());
+            const ids = new Set(cuentas.map((c) => String(c.fudo_account_id || "").split(".")[0]).filter(Boolean));
+            const nuestras = filas.filter((r) => ids.has(String(r.account_id)));
+            if (!nuestras.length) throw new Error(`El archivo tiene ${filas.length} filas pero ninguna es de una cuenta de partner.`);
+            let total = 0;
+            for (let i = 0; i < nuestras.length; i += 1000) {
+              const { data, error } = await sb.rpc("cargar_pagos", { p_filas: nuestras.slice(i, i + 1000) });
+              if (error) throw error;
+              total += data || 0;
+            }
+            pagosInfo = { n: pagosInfo.n + total, ultima: new Date().toISOString() };
+            ultimaCarga.textContent = "Última carga: " + new Date(pagosInfo.ultima).toLocaleString("es-AR", FMT_FECHA_HORA);
+            msg.replaceChildren(el("div", { class: "msg msg-ok",
+              text: `Listo: ${pl(nuestras.length, "mes de pago", "meses de pago")} de ${pl(new Set(nuestras.map((r) => r.account_id)).size, "cuenta de partner", "cuentas de partners")} ` +
+                `(de ${fmtNum.format(filas.length)} filas del archivo). Las cuotas se recalculan en el próximo sync (cada 2 h) o corrélo a mano en GitHub → Actions.` }));
+          } catch (err) {
+            console.error(err);
+            msg.replaceChildren(el("div", { class: "msg msg-error", text: "No se pudo cargar: " + (err.message || err) }));
+          }
+        } });
+      return el("section", { class: "panel" },
+        el("div", { class: "panel-head" }, el("h3", { text: "Pagos de los clientes (Metabase)" }), el("div", { class: "spacer" }),
+          ultimaCarga, input, el("button", { class: "btn btn-primary btn-sm", onclick: () => input.click() }, "Cargar CSV de pagos")),
+        el("div", { class: "panel-body" }, msg, el("p", { class: "help", style: "margin:0",
+          text: "Una vez por mes: subí el CSV de pagos (columnas account_id, mes, dia_inicio, monto). Con eso se calculan las cuotas de cada partner. Se guardan solo las cuentas de partners." })));
     }
 
     // ---- Facturas ----
