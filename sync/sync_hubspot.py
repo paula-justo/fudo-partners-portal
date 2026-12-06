@@ -384,14 +384,14 @@ def invitar_pendientes(sb: Supabase, portal_url: str) -> int:
 
 
 def correr():
-    for var in ("HUBSPOT_TOKEN", "SUPABASE_URL", "SUPABASE_SERVICE_KEY", "PORTAL_URL",
-                "METABASE_URL", "METABASE_API_KEY"):
+    for var in ("HUBSPOT_TOKEN", "SUPABASE_URL", "SUPABASE_SERVICE_KEY", "PORTAL_URL"):
         if not os.environ.get(var):
             sys.exit(f"Falta la variable {var}")
 
     hs = HubSpot(os.environ["HUBSPOT_TOKEN"])
     sb = Supabase(os.environ["SUPABASE_URL"], os.environ["SUPABASE_SERVICE_KEY"])
-    mb = Metabase(os.environ["METABASE_URL"], os.environ["METABASE_API_KEY"])
+    mb = (Metabase(os.environ["METABASE_URL"], os.environ["METABASE_API_KEY"])
+          if os.environ.get("METABASE_URL") and os.environ.get("METABASE_API_KEY") else None)
     invitaciones = 0
     try:
         print("1) Invitaciones")
@@ -414,12 +414,15 @@ def correr():
         for c in cuentas:
             c["actualizado_en"] = corrida
         sb.upsert("cuentas", cuentas, "hubspot_deal_id")
-        print("4) Metabase (pagos de los clientes)")
-        con_premio = [c for c in cuentas if c["estado"] in ("cliente", "baja") and id_fudo(c.get("fudo_account_id"))]
-        pagos = mb.meses_pagados([id_fudo(c["fudo_account_id"]) for c in con_premio])
-        premios = [q for c in con_premio for q in cuotas_de_premio(c, pagos.get(id_fudo(c["fudo_account_id"]), []))]
-        print(f"  cuentas cliente con ID Fudo: {len(con_premio)} · con pagos: {len(pagos)} · cuotas: {len(premios)}")
-        sb.rpc("sync_premios", {"p_cuentas": [c["hubspot_deal_id"] for c in con_premio], "p_cuotas": premios})
+        print("4) Premios (pagos de los clientes)")
+        if mb is None:
+            print("  Metabase no configurado: no se recalculan premios en esta corrida.")
+        else:
+            con_premio = [c for c in cuentas if c["estado"] in ("cliente", "baja") and id_fudo(c.get("fudo_account_id"))]
+            pagos = mb.meses_pagados([id_fudo(c["fudo_account_id"]) for c in con_premio])
+            premios = [q for c in con_premio for q in cuotas_de_premio(c, pagos.get(id_fudo(c["fudo_account_id"]), []))]
+            print(f"  cuentas cliente con ID Fudo: {len(con_premio)} · con pagos: {len(pagos)} · cuotas: {len(premios)}")
+            sb.rpc("sync_premios", {"p_cuentas": [c["hubspot_deal_id"] for c in con_premio], "p_cuotas": premios})
         # Cancela cuotas post-baja, limpia cuentas que dejaron de ser cliente
         # y borra las que ya no vienen de HubSpot (si no tienen premios pagados).
         sb.rpc("post_sync", {"p_corrida": corrida})
