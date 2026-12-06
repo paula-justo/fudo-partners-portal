@@ -115,12 +115,26 @@ En **Project Settings → API** (o **Data API**) vas a ver:
 | Tarea | Dónde |
 |---|---|
 | **Cargar pagos del mes** (1 vez por mes, antes de pagar premios) | En Metabase abrí la question [5500](https://metabase.fu.do/question/5500) → **Descargar → .csv**. En el portal: **Premios a pagar → Cargar CSV de pagos**. Las cuotas aparecen en el próximo sync (o corrélo en GitHub → Actions). |
+| Ver cuánto debo a cada partner | **Consolidado**: cuentas, clientes, pagado, a cobrar y próximas por partner. |
+| Pedir la factura | **Consolidado → Pedir factura**: abre un mail armado en tu Gmail con el detalle por negocio. Lo revisás y lo enviás. |
+| Partner de solo seguimiento (ej. Casa Schettini) | **Partners → Editar** → destildar *Genera premios*: se ven sus cuentas pero no suma cuotas. |
 | Pagar premios | **Premios a pagar** → tildar cuotas → *Marcar seleccionadas como pagadas*. El monto se puede corregir antes. |
 | Revisar facturas | **Facturas** → *Ver* → *Marcar pagada* (subiendo el comprobante) o *Rechazar* con el motivo. |
 | Nuevo partner / código | **Partners** → *+ Nuevo partner* o *Editar*. |
 | Dar de baja un partner | **Partners** → *Editar* → destildar *Activo* (deja de poder entrar). |
 | Ver si el sync anda | **Sync** (o GitHub → Actions). |
 | Reenviar invitación / resetear acceso | El partner usa *¿Olvidaste tu contraseña?* en el login. |
+
+## Aviso automático mensual (opcional)
+
+Una vez por mes (desde el día `AVISO_DIA`, por defecto el 5) el sync le manda a cada partner **activo** con premios a cobrar un mail desde tu casilla de Fudo, invitándolo a entrar al portal y subir la factura. Un solo aviso por partner y mes (queda registrado en `avisos_enviados`).
+
+Para activarlo, en GitHub → Settings → Secrets and variables → Actions:
+- Secret `SMTP_USER` = tu casilla de Fudo
+- Secret `SMTP_PASSWORD` = una **contraseña de aplicación** de Google (myaccount.google.com → Seguridad → Contraseñas de aplicaciones; requiere verificación en 2 pasos y que Google Workspace lo permita).
+- (Opcional) Variable `AVISO_DIA` = día del mes.
+
+Sin esos secrets no se envía nada.
 
 ## Cómo se calculan los premios
 

@@ -429,17 +429,18 @@
   // ===================================================================
   async function vistaAdmin(session) {
     pantallaCarga();
-    const st = { tab: "premios", filtroPartner: "", filtroFactura: "presentada", busqueda: "" };
-    let partners = [], pendientes = [], facturas = [], cuentas = [], sinPartner = [], logs = [], pagosInfo = { n: 0, ultima: null };
+    const st = { tab: "consolidado", filtroPartner: "", filtroFactura: "presentada", busqueda: "" };
+    let partners = [], pendientes = [], facturas = [], cuentas = [], sinPartner = [], logs = [], pagosInfo = { n: 0, ultima: null }, todosPremios = [];
 
     async function cargar() {
-      [partners, pendientes, facturas, cuentas, sinPartner, logs] = await Promise.all([
+      [partners, pendientes, facturas, cuentas, sinPartner, logs, todosPremios] = await Promise.all([
         traerTodo(() => sb.from("partners").select("*").order("nombre")),
         traerTodo(() => sb.from("premios").select("*, cuentas(nombre)").eq("estado", "pendiente").lte("periodo", mesActual()).order("periodo")),
         traerTodo(() => sb.from("facturas").select("*").order("creado_en", { ascending: false })),
         traerTodo(() => sb.from("cuentas").select("hubspot_deal_id,partner_id,nombre,estado,fecha_creacion,fecha_alta,pais,codigo,fudo_account_id").order("fecha_creacion", { ascending: false })),
         traerTodo(() => sb.from("codigos_sin_partner").select("*").order("cantidad", { ascending: false })),
         sb.from("sync_log").select("*").order("ejecutado_en", { ascending: false }).limit(20).then((r) => r.data || []),
+        traerTodo(() => sb.from("premios").select("partner_id,cuenta_id,cuota,periodo,monto,estado,fecha_pago,cuentas(nombre)").order("periodo")),
       ]);
       const ult = await sb.from("pagos_clientes").select("cargado_en", { count: "exact" }).order("cargado_en", { ascending: false }).limit(1);
       pagosInfo = { n: ult.count || 0, ultima: ult.data?.[0]?.cargado_en || null };
@@ -452,13 +453,95 @@
     function pintar() {
       contenido.replaceChildren(
         tabs([
+          { id: "consolidado", t: "Consolidado" },
           { id: "premios", t: "Premios a pagar", n: pendientes.length },
           { id: "facturas", t: "Facturas", n: facturas.filter((f) => f.estado === "presentada").length },
           { id: "partners", t: "Partners", n: partners.length },
           { id: "cuentas", t: "Cuentas", n: cuentas.length },
           { id: "sync", t: "Sync" },
         ], st.tab, (t) => { st.tab = t; pintar(); }),
-        { premios: panelPremios, facturas: panelFacturas, partners: panelPartners, cuentas: panelCuentas, sync: panelSync }[st.tab]());
+        { consolidado: panelConsolidado, premios: panelPremios, facturas: panelFacturas, partners: panelPartners, cuentas: panelCuentas, sync: panelSync }[st.tab]());
+    }
+
+    // ---- Consolidado por partner ----
+    function resumenPartner(p) {
+      const cs = cuentas.filter((c) => c.partner_id === p.id);
+      const ps = todosPremios.filter((x) => x.partner_id === p.id);
+      const suma = (arr) => arr.reduce((a, x) => a + (+x.monto || 0), 0);
+      const pagadas = ps.filter((x) => x.estado === "pagado");
+      const aCobrar = ps.filter((x) => x.estado === "pendiente" && x.periodo <= mesActual());
+      const proximas = ps.filter((x) => x.estado === "pendiente" && x.periodo > mesActual());
+      const ultFactura = facturas.filter((f) => f.partner_id === p.id)[0] || null;
+      return { cuentas: cs.length, clientes: cs.filter((c) => c.estado === "cliente").length,
+        pagadas, pagado: suma(pagadas), aCobrar, montoACobrar: suma(aCobrar), proximas,
+        ultPago: pagadas.map((x) => x.fecha_pago).filter(Boolean).sort().pop() || null, ultFactura };
+    }
+
+    function pedirFactura(p) {
+      const r = resumenPartner(p);
+      if (!r.aCobrar.length) return toast("Este partner no tiene premios a cobrar");
+      const porNegocio = new Map();
+      r.aCobrar.forEach((x) => {
+        const k = x.cuentas?.nombre || x.cuenta_id;
+        const v = porNegocio.get(k) || { cuotas: 0, monto: 0 };
+        v.cuotas += 1; v.monto += +x.monto || 0; porNegocio.set(k, v);
+      });
+      const mesTxt = MESES[new Date().getMonth()].toUpperCase();
+      const asunto = `FUDO | Consolidado premios ${mesTxt} | Partner ${p.nombre.toUpperCase()}`;
+      const lineas = [...porNegocio].map(([n, v]) => `• ${n}: ${v.cuotas} ${v.cuotas === 1 ? "mes" : "meses"} — ${plata(v.monto)}`);
+      const conPortal = p.activo && p.user_id;
+      const cuerpo = [
+        `Hola ${p.nombre.split(" ")[0]},`, "",
+        "Te informamos que tenés premios pendientes de cobro. A continuación el detalle:", "",
+        ...lineas, "",
+        `Total a cobrar: ${plata(r.montoACobrar)}`, "",
+        `Por favor, envianos la factura correspondiente por el monto total de ${plata(r.montoACobrar)} respondiendo este mail para proceder con el pago.`,
+        conPortal ? `También podés ver el detalle y subir la factura en el Portal de Partners: ${location.origin + location.pathname}` : null,
+        "", "Datos de facturación:", "Comandarina SRL", "CUIT: 30-71773923-6", "",
+        "Saludos,", "Paula Justo", "Country Manager · Fudo",
+      ].filter((x) => x !== null).join("\n");
+      const url = "https://mail.google.com/mail/?authuser=" + encodeURIComponent(session.user.email) +
+        "&view=cm&fs=1&to=" + encodeURIComponent(p.email) + "&su=" + encodeURIComponent(asunto) + "&body=" + encodeURIComponent(cuerpo);
+      window.open(url, "_blank", "noopener");
+    }
+
+    function panelConsolidado() {
+      const q = norm(st.busqueda);
+      const filas = partners
+        .filter((p) => !q || norm(p.nombre + " " + p.email + " " + (p.codigos || []).join(" ")).includes(q))
+        .map((p) => ({ p, r: resumenPartner(p) }))
+        .sort((a, b) => b.r.montoACobrar - a.r.montoACobrar || b.r.cuentas - a.r.cuentas);
+      const tot = filas.reduce((a, { r }) => ({ cuentas: a.cuentas + r.cuentas, clientes: a.clientes + r.clientes, pagado: a.pagado + r.pagado,
+        nPag: a.nPag + r.pagadas.length, cobrar: a.cobrar + r.montoACobrar, nCob: a.nCob + r.aCobrar.length, prox: a.prox + r.proximas.length }),
+        { cuentas: 0, clientes: 0, pagado: 0, nPag: 0, cobrar: 0, nCob: 0, prox: 0 });
+      const trs = filas.map(({ p, r }) => el("tr", {},
+        el("td", {}, el("div", { text: p.nombre }),
+          el("div", { class: "muted" }, p.genera_premios === false ? el("span", { class: "badge b-gris", text: "Solo seguimiento" }) : null,
+            p.genera_premios !== false && !p.activo ? " Inactivo" : null, p.activo && !p.user_id ? " Invitación pendiente" : null)),
+        el("td", { class: "r num", text: fmtNum.format(r.cuentas) }),
+        el("td", { class: "r num", text: fmtNum.format(r.clientes) }),
+        el("td", { class: "r num" }, el("div", { text: p.genera_premios === false ? "—" : plata(r.pagado) }),
+          r.pagadas.length ? el("div", { class: "muted", text: `${pl(r.pagadas.length, "cuota", "cuotas")}${r.ultPago ? " · últ. " + fecha(r.ultPago) : ""}` }) : null),
+        el("td", { class: "r num" }, el("div", { text: p.genera_premios === false ? "—" : plata(r.montoACobrar), style: r.montoACobrar ? "font-weight:600" : null }),
+          r.aCobrar.length ? el("div", { class: "muted", text: pl(r.aCobrar.length, "cuota", "cuotas") }) : null),
+        el("td", { class: "r num", text: r.proximas.length ? fmtNum.format(r.proximas.length) : "—" }),
+        el("td", {}, r.ultFactura ? [badgeFactura(r.ultFactura.estado), el("div", { class: "muted", text: fecha(r.ultFactura.creado_en) })] : el("span", { class: "muted", text: "—" })),
+        el("td", {}, el("div", { class: "actions" },
+          r.aCobrar.length ? el("button", { class: "btn btn-sm btn-primary", title: "Abre un mail en Gmail para revisar y enviar", onclick: () => pedirFactura(p) }, "Pedir factura") : null,
+          r.aCobrar.length ? el("button", { class: "btn btn-sm", onclick: () => { st.tab = "premios"; st.filtroPartner = p.id; pintar(); } }, "Ver cuotas") : null))));
+      const busq = el("input", { class: "input", type: "search", placeholder: "Buscar partner…", value: st.busqueda, "aria-label": "Buscar",
+        oninput: (e) => { st.busqueda = e.target.value; const pos = e.target.selectionStart; pintar(); const n = contenido.querySelector('input[type="search"]'); n.focus(); n.setSelectionRange(pos, pos); } });
+      return el("section", { class: "panel" },
+        el("div", { class: "panel-head" }, el("h3", { text: "Consolidado por partner" }), el("div", { class: "spacer" }), busq),
+        tabla([{ t: "Partner" }, { t: "Cuentas", r: true }, { t: "Clientes", r: true }, { t: "Pagado", r: true }, { t: "A cobrar", r: true }, { t: "Próximas", r: true }, { t: "Última factura" }, { t: "" }],
+          trs, "No hay partners cargados."),
+        el("div", { class: "totales" },
+          el("span", {}, "Cuentas: ", el("b", { text: fmtNum.format(tot.cuentas) })),
+          el("span", {}, "Clientes: ", el("b", { text: fmtNum.format(tot.clientes) })),
+          el("span", {}, "Pagado: ", el("b", { text: `${plata(tot.pagado)} (${pl(tot.nPag, "cuota", "cuotas")})` })),
+          el("span", {}, "A cobrar: ", el("b", { text: `${plata(tot.cobrar)} (${pl(tot.nCob, "cuota", "cuotas")})` }))),
+        el("div", { class: "panel-body" }, el("p", { class: "help", style: "margin:0",
+          text: "“Pedir factura” abre un mail ya armado en tu Gmail con el detalle por negocio: lo revisás y lo enviás vos. “A cobrar” son cuotas de meses ya pagados por el cliente; “Próximas” son de meses futuros (pagos anuales/semestrales)." })));
     }
 
     function selectorPartner(valor, onchange, todosLbl = "Todos los partners") {
@@ -662,17 +745,18 @@
     }
 
     function dlgPartner(p) {
-      const esNuevo = !p; p = p || { nombre: "", email: "", pais: "Argentina", codigos: [], activo: true };
+      const esNuevo = !p; p = p || { nombre: "", email: "", pais: "Argentina", codigos: [], activo: true, genera_premios: true };
       const nombre = el("input", { class: "input", id: "pn", value: p.nombre, required: true });
       const email = el("input", { class: "input", id: "pe", type: "email", value: p.email, required: true, disabled: !esNuevo && !!p.user_id });
       const pais = el("select", { class: "input", id: "pp" }, ["Argentina", "Chile", "México", "Colombia", "Uruguay", "Paraguay", "Perú", "Brasil", "España"].map((x) => el("option", { value: x, selected: p.pais === x, text: x })));
       const cods = el("input", { class: "input", id: "pc", value: (p.codigos || []).join(", "), placeholder: "Ej: PARTNER.GIUPPONE, alejogiuppone" });
       const activo = el("input", { type: "checkbox", id: "pa", checked: p.activo });
+      const generaPremios = el("input", { type: "checkbox", id: "pg", checked: p.genera_premios !== false });
       const msg = el("div");
       const ok = el("button", { class: "btn btn-primary", onclick: async () => {
         msg.replaceChildren();
         const fila = {
-          nombre: nombre.value.trim(), pais: pais.value, activo: activo.checked,
+          nombre: nombre.value.trim(), pais: pais.value, activo: activo.checked, genera_premios: generaPremios.checked,
           codigos: [...new Set(cods.value.split(/[,;]+/).map(limpiarCodigo).filter((c) => claveCodigo(c)))],
         };
         if (esNuevo || !p.user_id) fila.email = email.value.trim().toLowerCase();
@@ -695,7 +779,8 @@
         el("div", { class: "field" }, el("label", { for: "pp", text: "País" }), pais),
         el("div", { class: "field" }, el("label", { for: "pc", text: "Códigos promo (separados por coma)" }), cods,
           el("p", { class: "help", text: "Escribilos como están en HubSpot. PARTNER.GIUPPONE, partner-giuppone y FUDO.PARTNER-GIUPPONE cuentan como el mismo código. También se aceptan códigos sin \"partner\" (ej. CASASCHETTINI)." })),
-        el("label", { style: "display:flex;gap:8px;align-items:center" }, activo, "Activo (puede entrar al portal)")],
+        el("label", { style: "display:flex;gap:8px;align-items:center" }, activo, "Activo (puede entrar al portal)"),
+        el("label", { style: "display:flex;gap:8px;align-items:center;margin-top:8px" }, generaPremios, "Genera premios (destildar para partners de solo seguimiento)")],
         [el("button", { class: "btn", onclick: () => d.close() }, "Cancelar"), ok]);
     }
 

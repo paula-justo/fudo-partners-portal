@@ -16,6 +16,9 @@ Variables de entorno (en GitHub → Settings → Secrets and variables → Actio
   SUPABASE_URL           https://xxxx.supabase.co
   SUPABASE_SERVICE_KEY   secret key de Supabase (sb_secret_... o la service_role vieja) — ¡secreta!
   PORTAL_URL             URL pública del portal (para el link de la invitación)
+  SMTP_USER / SMTP_PASSWORD  (opcional) casilla y contraseña de aplicación para el aviso mensual
+                         de premios pendientes (ej. pjusto@fu.do). Sin esto, no se manda ningún aviso.
+  AVISO_DIA              (opcional) día del mes desde el que se manda el aviso (default 5)
   METABASE_URL           (opcional) URL de Metabase, solo si la API es accesible desde afuera
   METABASE_API_KEY       (opcional) API key de Metabase — ¡secreta!
 """
@@ -23,8 +26,11 @@ from __future__ import annotations
 
 import os
 import re
+import smtplib
 import sys
 import time
+from email.message import EmailMessage
+from zoneinfo import ZoneInfo
 from datetime import date, datetime, timezone
 
 import requests
@@ -449,6 +455,53 @@ class Supabase:
 # Corrida
 # ---------------------------------------------------------------------------
 
+def fmt_plata(n: float) -> str:
+    return "$ " + f"{n:,.0f}".replace(",", ".")
+
+
+def enviar_avisos(sb: "Supabase", portal_url: str) -> int:
+    """Una vez por mes (desde AVISO_DIA), avisa a cada partner activo con premios a cobrar
+    que entre al portal. Sale desde SMTP_USER (ej. pjusto@fu.do). Sin SMTP configurado, no hace nada."""
+    usuario, clave = os.environ.get("SMTP_USER"), os.environ.get("SMTP_PASSWORD")
+    if not (usuario and clave):
+        print("  avisos: SMTP no configurado, no se envía nada")
+        return 0
+    hoy = datetime.now(ZoneInfo("America/Argentina/Buenos_Aires")).date()
+    if hoy.day < int(os.environ.get("AVISO_DIA") or 5):
+        print(f"  avisos: todavía no es el día de aviso (hoy {hoy.day})")
+        return 0
+    mes = hoy.replace(day=1).isoformat()
+    ya = {a["partner_id"] for a in sb.select("avisos_enviados", f"select=partner_id&mes=eq.{mes}")}
+    partners = {p["id"]: p for p in sb.select(
+        "partners", "select=id,nombre,email,activo,user_id,genera_premios&activo=is.true&genera_premios=is.true&user_id=not.is.null")}
+    saldo: dict[str, float] = {}
+    for pr in sb.select("premios", f"select=partner_id,monto&estado=eq.pendiente&periodo=lte.{mes}"):
+        if pr["partner_id"] in partners:
+            saldo[pr["partner_id"]] = saldo.get(pr["partner_id"], 0) + float(pr["monto"] or 0)
+    enviados = 0
+    with smtplib.SMTP_SSL(os.environ.get("SMTP_HOST") or "smtp.gmail.com", 465, timeout=60) as smtp:
+        smtp.login(usuario, clave)
+        for pid, total in saldo.items():
+            if pid in ya or total <= 0:
+                continue
+            p = partners[pid]
+            msg = EmailMessage()
+            msg["From"] = f"Paula Justo - Fudo <{usuario}>"
+            msg["To"] = p["email"]
+            msg["Subject"] = "Fudo | Tenés premios para cobrar"
+            msg.set_content(
+                f"Hola {p['nombre'].split(' ')[0]},\n\n"
+                f"Tenés {fmt_plata(total)} en premios para cobrar por tus clientes de Fudo.\n\n"
+                f"Entrá al Portal de Partners para ver el detalle por negocio y subir tu factura:\n{portal_url}\n\n"
+                "Datos de facturación: Comandarina SRL · CUIT 30-71773923-6\n\n"
+                "¡Gracias!\nPaula Justo\nCountry Manager · Fudo")
+            smtp.send_message(msg)
+            sb.insert("avisos_enviados", [{"partner_id": pid, "mes": mes, "monto": round(total, 2)}])
+            enviados += 1
+            print(f"  aviso enviado a {p['email']} ({fmt_plata(total)})")
+    return enviados
+
+
 def invitar_pendientes(sb: Supabase, portal_url: str) -> int:
     pendientes = sb.select("partners", "select=id,email&user_id=is.null&activo=is.true")
     n = 0
@@ -484,7 +537,8 @@ def correr():
         etapas = hs.etapas()
         deals = hs.deals_partner()
         print(f"  deals con código partner: {len(deals)}")
-        partners = sb.select("partners", "select=id,codigos")
+        partners = sb.select("partners", "select=id,codigos,genera_premios")
+        sin_premios = {p["id"] for p in partners if p.get("genera_premios") is False}
         extra = sorted({k for p in partners for k in (p.get("codigos") or []) if "partner" not in k.lower()})
         if extra:
             vistos = {str(d["id"]) for d in deals}
@@ -508,12 +562,20 @@ def correr():
         print(f"  fuente de pagos: {'API de Metabase' if mb else 'tabla pagos_clientes (CSV cargado en el portal)'}")
         con_premio = [c for c in cuentas if c["estado"] in ("cliente", "baja") and id_fudo(c.get("fudo_account_id"))]
         pagos = fuente.meses_pagados([id_fudo(c["fudo_account_id"]) for c in con_premio])
-        premios = [q for c in con_premio for q in cuotas_de_premio(c, pagos.get(id_fudo(c["fudo_account_id"]), []))]
+        # Partners de solo seguimiento (genera_premios = false) no suman cuotas; sus pendientes se borran.
+        premios = [q for c in con_premio if c["partner_id"] not in sin_premios
+                   for q in cuotas_de_premio(c, pagos.get(id_fudo(c["fudo_account_id"]), []))]
         print(f"  cuentas cliente con ID Fudo: {len(con_premio)} · con pagos: {len(pagos)} · cuotas: {len(premios)}")
         sb.rpc("sync_premios", {"p_cuentas": [c["hubspot_deal_id"] for c in con_premio], "p_cuotas": premios})
         # Cancela cuotas post-baja, limpia cuentas que dejaron de ser cliente
         # y borra las que ya no vienen de HubSpot (si no tienen premios pagados).
         sb.rpc("post_sync", {"p_corrida": corrida})
+
+        print("5) Avisos de premios pendientes")
+        try:
+            enviar_avisos(sb, os.environ["PORTAL_URL"])
+        except Exception as e:  # un problema con el mail no frena el sync
+            print(f"  avisos: error al enviar ({e})")
 
         sb.delete("codigos_sin_partner", "codigo_key=neq.__nada__")
         if sin_partner:

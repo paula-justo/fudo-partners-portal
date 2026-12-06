@@ -27,6 +27,9 @@ create table if not exists public.partners (
   creado_en     timestamptz not null default now()
 );
 
+-- Partners que solo se siguen (ej. alianzas): ven sus cuentas pero no generan premios.
+alter table public.partners add column if not exists genera_premios boolean not null default true;
+
 -- Cuentas (deals de HubSpot) vinculadas a un partner por su código promo.
 create table if not exists public.cuentas (
   hubspot_deal_id  text primary key,
@@ -95,6 +98,15 @@ create table if not exists public.pagos_clientes (
   monto       numeric not null,
   cargado_en  timestamptz not null default now(),
   primary key (account_id, mes)
+);
+
+-- Avisos automáticos de premios pendientes (uno por partner y mes).
+create table if not exists public.avisos_enviados (
+  partner_id  uuid not null references public.partners(id) on delete cascade,
+  mes         date not null,
+  monto       numeric,
+  enviado_en  timestamptz not null default now(),
+  primary key (partner_id, mes)
 );
 
 -- Registro de cada corrida del sync.
@@ -292,6 +304,11 @@ create policy codigos_admin on public.codigos_sin_partner for select to authenti
 alter table public.pagos_clientes enable row level security;
 drop policy if exists pagos_admin on public.pagos_clientes;
 create policy pagos_admin on public.pagos_clientes for select to authenticated
+  using (public.es_admin());
+
+alter table public.avisos_enviados enable row level security;
+drop policy if exists avisos_admin on public.avisos_enviados;
+create policy avisos_admin on public.avisos_enviados for select to authenticated
   using (public.es_admin());
 
 drop policy if exists sync_log_admin on public.sync_log;

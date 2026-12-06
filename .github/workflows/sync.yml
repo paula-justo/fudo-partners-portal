@@ -26,3 +26,6 @@ jobs:
           PORTAL_URL: ${{ vars.PORTAL_URL }}
           METABASE_URL: ${{ vars.METABASE_URL }}
           METABASE_API_KEY: ${{ secrets.METABASE_API_KEY }}
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          AVISO_DIA: ${{ vars.AVISO_DIA }}
