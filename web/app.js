@@ -85,6 +85,8 @@
     cliente: ["Cliente", "b-verde"], en_proceso: ["En proceso", "b-azul"],
     baja: ["Baja", "b-gris"], perdida: ["Perdida", "b-rojo"],
   };
+  const infoCuenta = (c) => c ? el("span", { class: "info-cta" }, badgeCuenta(c.estado),
+    el("span", { class: "muted num", text: c.fecha_alta ? " Cliente ganado el " + fecha(c.fecha_alta) : " Sin fecha de alta" })) : null;
   const badgeCuenta = (e) => { const [t, c] = ESTADO_CUENTA[e] || [e, "b-gris"]; return el("span", { class: "badge " + c, text: t }); };
 
   function estadoPremio(p) {
@@ -278,7 +280,7 @@
     try {
       [cuentas, premios, facturas] = await Promise.all([
         traerTodo(() => sb.from("cuentas").select("*").order("fecha_creacion", { ascending: false })),
-        traerTodo(() => sb.from("premios").select("*, cuentas(nombre)").order("periodo", { ascending: true })),
+        traerTodo(() => sb.from("premios").select("*, cuentas(nombre,estado,fecha_alta)").order("periodo", { ascending: true })),
         traerTodo(() => sb.from("facturas").select("*").order("creado_en", { ascending: false })),
       ]);
     } catch (e) { console.error(e); return toast("No se pudieron cargar tus datos. Probá recargar la página."); }
@@ -328,7 +330,7 @@
           .map(([v, t]) => el("option", { value: v, selected: st.filtroCuenta === v, text: t })));
       return el("section", { class: "panel" },
         el("div", { class: "panel-head" }, el("h3", { text: "Cuentas con tu código" }), el("div", { class: "spacer" }), sel, busq),
-        tabla([{ t: "Cuenta" }, { t: "Estado" }, { t: "Creada" }, { t: "Cliente desde" }, { t: "Plan" }, { t: "País" }],
+        tabla([{ t: "Cuenta" }, { t: "Estado" }, { t: "Creada" }, { t: "Cliente ganado" }, { t: "Plan" }, { t: "País" }],
           filas, cuentas.length ? "No hay cuentas con ese filtro." : "Todavía no hay cuentas con tu código. Cuando un negocio se registre con él, va a aparecer acá."));
     }
 
@@ -340,7 +342,7 @@
       for (const [, ps] of porCuenta) {
         const N = cuotasDe(partner);
         const pagadasCta = premios.filter((x) => x.cuenta_id === ps[0].cuenta_id && x.estado === "pagado").length;
-        filas.push(el("tr", { class: "group-row" }, el("td", { colspan: "5" }, ps[0].cuentas?.nombre || "Cuenta", " ",
+        filas.push(el("tr", { class: "group-row" }, el("td", { colspan: "5" }, ps[0].cuentas?.nombre || "Cuenta", " ", infoCuenta(ps[0].cuentas), " ",
           el("span", { class: "muted", style: "font-weight:500", text: `· ${pagadasCta} de ${N} pagadas ` }),
           pagadasCta >= N ? el("span", { class: "badge b-verde", text: "Completo" }) : null)));
         ps.forEach((p) => filas.push(el("tr", {},
@@ -442,12 +444,12 @@
     async function cargar() {
       [partners, pendientes, facturas, cuentas, sinPartner, logs, todosPremios] = await Promise.all([
         traerTodo(() => sb.from("partners").select("*").order("nombre")),
-        traerTodo(() => sb.from("premios").select("*, cuentas(nombre)").eq("estado", "pendiente").lte("periodo", mesActual()).order("periodo")),
+        traerTodo(() => sb.from("premios").select("*, cuentas(nombre,estado,fecha_alta)").eq("estado", "pendiente").lte("periodo", mesActual()).order("periodo")),
         traerTodo(() => sb.from("facturas").select("*").order("creado_en", { ascending: false })),
         traerTodo(() => sb.from("cuentas").select("hubspot_deal_id,partner_id,nombre,estado,fecha_creacion,fecha_alta,pais,codigo,fudo_account_id").order("fecha_creacion", { ascending: false })),
         traerTodo(() => sb.from("codigos_sin_partner").select("*").order("cantidad", { ascending: false })),
         sb.from("sync_log").select("*").order("ejecutado_en", { ascending: false }).limit(20).then((r) => r.data || []),
-        traerTodo(() => sb.from("premios").select("partner_id,cuenta_id,cuota,periodo,monto,estado,fecha_pago,cuentas(nombre)").order("periodo")),
+        traerTodo(() => sb.from("premios").select("partner_id,cuenta_id,cuota,periodo,monto,estado,fecha_pago,cuentas(nombre,estado,fecha_alta)").order("periodo")),
       ]);
       const ult = await sb.from("pagos_clientes").select("cargado_en", { count: "exact" }).order("cargado_en", { ascending: false }).limit(1);
       pagosInfo = { n: ult.count || 0, ultima: ult.data?.[0]?.cargado_en || null };
@@ -585,7 +587,7 @@
             } });
           filas.push(el("tr", {},
             el("td", {}, el("input", { type: "checkbox", id: "chk-" + p.id, "aria-label": "Seleccionar cuota", onchange: (e) => e.target.checked ? sel.add(p.id) : sel.delete(p.id) })),
-            el("td", { text: p.cuentas?.nombre || p.cuenta_id }),
+            el("td", {}, el("div", { text: p.cuentas?.nombre || p.cuenta_id }), el("div", { class: "sub" }, infoCuenta(p.cuentas))),
             el("td", { class: "muted", text: `Cuota ${p.cuota}/${cuotasDe(partners.find((x) => x.id === p.partner_id))}` }),
             el("td", { text: mes(p.periodo) }),
             el("td", { class: "r" }, monto),
@@ -812,7 +814,7 @@
       return el("section", { class: "panel" },
         el("div", { class: "panel-head" }, el("h3", { text: `Cuentas (${fmtNum.format(lista.length)})` }), el("div", { class: "spacer" }),
           selectorPartner(st.filtroPartner, (v) => { st.filtroPartner = v; pintar(); }), busq),
-        tabla([{ t: "Cuenta" }, { t: "Partner" }, { t: "Estado" }, { t: "Creada" }, { t: "Cliente desde" }, { t: "País" }], filas, "No hay cuentas con ese filtro."),
+        tabla([{ t: "Cuenta" }, { t: "Partner" }, { t: "Estado" }, { t: "Creada" }, { t: "Cliente ganado" }, { t: "País" }], filas, "No hay cuentas con ese filtro."),
         lista.length > 500 ? el("div", { class: "panel-body muted", text: "Mostrando las primeras 500. Usá el buscador o el filtro de partner." }) : null);
     }
 
