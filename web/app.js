@@ -162,7 +162,12 @@
       .sort((a, b) => String(b.fecha_alta || b.fecha_creacion || "").localeCompare(String(a.fecha_alta || a.fecha_creacion || "")));
     if (!lista.length) return el("div", { class: "empty", text: "Todavía no hay negocios con premios." });
     const cols = Array.from({ length: N }, (_, i) => i + 1);
-    const filas = lista.map((c) => {
+    const info = (c) => { const ps = porCuenta.get(c.hubspot_deal_id) || [];
+      return { pag: ps.filter((p) => p.estado === "pagado").length, cobrar: ps.filter((p) => estadoPremio(p) === "a_cobrar").length }; };
+    const esCompleto = (c) => c.premio_saldado || (N > 0 && info(c).pag >= N);
+    const enCurso = lista.filter((c) => !esCompleto(c)).sort((a, b) => (info(b).cobrar > 0) - (info(a).cobrar > 0));
+    const completos = lista.filter(esCompleto);
+    const fila = (c) => {
       const ps = porCuenta.get(c.hubspot_deal_id) || [];
       const porCuota = {}; ps.forEach((p) => { porCuota[p.cuota] = p; });
       const pagadas = ps.filter((p) => p.estado === "pagado").length;
@@ -181,7 +186,7 @@
           : el("div", { class: "c-est", text: "Cancelada" }));
       });
       const estado = completo
-        ? [el("span", { class: "badge b-verde", text: "Completo" }), c.premio_saldado ? el("div", { class: "muted c-nota", text: "pagado antes del portal" }) : null]
+        ? [el("span", { class: "badge b-verde", text: "Completo" }), c.premio_saldado ? el("div", { class: "muted c-nota", text: "marcado como entregado" }) : null]
         : el("span", { class: "num estado-n", text: `${pagadas}/${N}` });
       return el("tr", {},
         el("td", { class: "negocio" },
@@ -194,11 +199,25 @@
           c.premio_saldado
             ? el("button", { class: "btn-link", onclick: () => acciones.saldar(c, false) }, "Deshacer pagado completo")
             : !completo ? el("button", { class: "btn-link", onclick: () => acciones.saldar(c, true) }, "Ya está pagado completo") : null) : null);
-    });
+    };
+    const nCols = N + 2 + (acciones ? 1 : 0);
+    const cuerpoCompletos = el("tbody", { class: "completos", hidden: true }, completos.map(fila));
+    const filas = [
+      el("tbody", {}, enCurso.length ? enCurso.map(fila)
+        : el("tr", {}, el("td", { colspan: String(nCols), class: "empty", text: "No hay negocios con pagos en curso." }))),
+      completos.length ? el("tbody", {}, el("tr", { class: "fila-grupo" }, el("td", { colspan: String(nCols) },
+        el("button", { class: "grupo-toggle", onclick: (e) => {
+          cuerpoCompletos.hidden = !cuerpoCompletos.hidden;
+          e.currentTarget.querySelector(".chev").textContent = cuerpoCompletos.hidden ? "▸" : "▾";
+        } }, el("span", { class: "chev", text: "▸" }), el("span", { class: "badge b-verde", text: "Completo" }),
+          ` ${pl(completos.length, "negocio con el premio entregado", "negocios con el premio entregado")} por completo`,
+          el("span", { class: "muted", text: " · ver / ocultar" }))))) : null,
+      completos.length ? cuerpoCompletos : null,
+    ];
     return el("div", { class: "table-wrap" }, el("table", { class: "grilla" },
       el("thead", {}, el("tr", {}, el("th", { text: "Negocio" }), cols.map((k) => el("th", { class: "c", text: "Pago " + k })),
         el("th", { class: "c", text: "Estado" }), acciones ? el("th", { text: "Acción" }) : null)),
-      el("tbody", {}, filas)));
+      filas));
   }
 
   const leyenda = () => el("div", { class: "leyenda" },

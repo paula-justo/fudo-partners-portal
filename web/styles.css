@@ -216,3 +216,7 @@ td.c-accion .btn-link { display: block; margin-top: 4px; font-size: 12px; }
 .pb-tit { font-weight: 700; color: var(--ambar); margin-bottom: 6px; }
 .pb-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 4px 28px; }
 .pb-item { display: flex; justify-content: space-between; gap: 12px; }
+tr.fila-grupo td { background: #FAFBFC; padding: 8px 16px; border-top: 2px solid var(--linea); }
+.grupo-toggle { background: none; border: 0; padding: 0; cursor: pointer; font-weight: 600; display: inline-flex; gap: 8px; align-items: center; }
+.grupo-toggle .chev { color: var(--gris); width: 12px; }
+tbody.completos tr td { opacity: .85; }
