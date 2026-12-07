@@ -53,6 +53,11 @@ create table if not exists public.cuentas (
   abono_mensual    numeric,
   actualizado_en   timestamptz not null default now()
 );
+-- Premio ya pagado en su totalidad (ej. cliente viejo, pagado antes del portal):
+-- el sync no le genera más cuotas.
+alter table public.cuentas add column if not exists premio_saldado boolean not null default false;
+alter table public.cuentas add column if not exists premio_saldado_en date;
+alter table public.cuentas add column if not exists premio_saldado_nota text;
 create index if not exists cuentas_partner_idx on public.cuentas(partner_id);
 
 -- Premios: 5 cuotas por cuenta que pasa a cliente. El sync las crea;
@@ -174,6 +179,7 @@ begin
   select x.cuenta_id, c.partner_id, x.cuota, x.periodo, x.monto, 'pendiente', x.comentario
     from jsonb_to_recordset(p_cuotas) as x(cuenta_id text, cuota smallint, periodo date, monto numeric, comentario text)
     join public.cuentas c on c.hubspot_deal_id = x.cuenta_id
+   where not c.premio_saldado
   on conflict (cuenta_id, cuota) do update
     set periodo = excluded.periodo, monto = excluded.monto, comentario = excluded.comentario, estado = 'pendiente'
     where public.premios.estado <> 'pagado';
@@ -209,6 +215,23 @@ do $$ begin
   end if;
 end $$;
 
+-- Marcar / desmarcar "premio pagado en su totalidad" (solo admins).
+create or replace function public.saldar_cuenta(p_cuenta text, p_saldado boolean, p_nota text default null) returns void
+language plpgsql security definer set search_path = public as $$
+begin
+  if not public.es_admin() then raise exception 'Solo un admin puede hacer esto'; end if;
+  update public.cuentas
+     set premio_saldado = p_saldado,
+         premio_saldado_en = case when p_saldado then current_date end,
+         premio_saldado_nota = case when p_saldado then nullif(trim(p_nota), '') end
+   where hubspot_deal_id = p_cuenta;
+  if p_saldado then
+    delete from public.premios where cuenta_id = p_cuenta and estado <> 'pagado';
+  end if;
+end $$;
+revoke all on function public.saldar_cuenta(text, boolean, text) from public, anon;
+grant execute on function public.saldar_cuenta(text, boolean, text) to authenticated;
+
 -- Limpieza que corre el sync después de actualizar cuentas y premios.
 create or replace function public.post_sync(p_corrida timestamptz) returns void
 language plpgsql security definer set search_path = public as $$
@@ -223,9 +246,12 @@ begin
   delete from public.premios pr using public.cuentas c
    where c.hubspot_deal_id = pr.cuenta_id and c.estado in ('en_proceso','perdida')
      and pr.estado <> 'pagado';
+  -- Cuentas con el premio ya pagado completo: no llevan cuotas pendientes.
+  delete from public.premios pr using public.cuentas c
+   where c.hubspot_deal_id = pr.cuenta_id and c.premio_saldado and pr.estado <> 'pagado';
   -- Cuentas que ya no vinieron de HubSpot: se borran, salvo que tengan premios pagados.
   delete from public.cuentas c
-   where c.actualizado_en < p_corrida
+   where c.actualizado_en < p_corrida and not c.premio_saldado
      and not exists (select 1 from public.premios pr
                       where pr.cuenta_id = c.hubspot_deal_id and pr.estado = 'pagado');
 end $$;

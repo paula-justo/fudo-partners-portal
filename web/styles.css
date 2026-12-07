@@ -165,3 +165,4 @@ td.num, td.r { white-space: nowrap; }
 .info-cta { font-weight: 500; white-space: nowrap; margin-left: 4px; }
 .info-cta .badge { margin-right: 2px; }
 td .sub { font-size: 12px; margin-top: 2px; }
+td .btn-link { display: block; margin-top: 3px; font-size: 12px; }

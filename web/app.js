@@ -86,7 +86,9 @@
     baja: ["Baja", "b-gris"], perdida: ["Perdida", "b-rojo"],
   };
   const infoCuenta = (c) => c ? el("span", { class: "info-cta" }, badgeCuenta(c.estado),
-    el("span", { class: "muted num", text: c.fecha_alta ? " Cliente ganado el " + fecha(c.fecha_alta) : " Sin fecha de alta" })) : null;
+    el("span", { class: "muted num", text: c.fecha_alta ? " Cliente ganado el " + fecha(c.fecha_alta) : " Sin fecha de alta" }),
+    c.premio_saldado ? [" ", badgeSaldado()] : null) : null;
+  const badgeSaldado = () => el("span", { class: "badge b-verde", text: "Premio pagado completo" });
   const badgeCuenta = (e) => { const [t, c] = ESTADO_CUENTA[e] || [e, "b-gris"]; return el("span", { class: "badge " + c, text: t }); };
 
   function estadoPremio(p) {
@@ -280,7 +282,7 @@
     try {
       [cuentas, premios, facturas] = await Promise.all([
         traerTodo(() => sb.from("cuentas").select("*").order("fecha_creacion", { ascending: false })),
-        traerTodo(() => sb.from("premios").select("*, cuentas(nombre,estado,fecha_alta)").order("periodo", { ascending: true })),
+        traerTodo(() => sb.from("premios").select("*, cuentas(nombre,estado,fecha_alta,premio_saldado)").order("periodo", { ascending: true })),
         traerTodo(() => sb.from("facturas").select("*").order("creado_en", { ascending: false })),
       ]);
     } catch (e) { console.error(e); return toast("No se pudieron cargar tus datos. Probá recargar la página."); }
@@ -318,7 +320,7 @@
         .filter((c) => !q || norm(c.nombre).includes(q))
         .map((c) => el("tr", {},
           el("td", {}, el("div", { text: c.nombre }), c.fudo_account_id ? el("div", { class: "muted", text: "ID " + c.fudo_account_id }) : null),
-          el("td", {}, badgeCuenta(c.estado)),
+          el("td", {}, badgeCuenta(c.estado), c.premio_saldado ? [" ", badgeSaldado()] : null),
           el("td", { class: "num", text: fecha(c.fecha_creacion) }),
           el("td", { class: "num", text: fecha(c.fecha_alta) }),
           el("td", { text: c.plan || "—" }),
@@ -344,7 +346,7 @@
         const pagadasCta = premios.filter((x) => x.cuenta_id === ps[0].cuenta_id && x.estado === "pagado").length;
         filas.push(el("tr", { class: "group-row" }, el("td", { colspan: "5" }, ps[0].cuentas?.nombre || "Cuenta", " ", infoCuenta(ps[0].cuentas), " ",
           el("span", { class: "muted", style: "font-weight:500", text: `· ${pagadasCta} de ${N} pagadas ` }),
-          pagadasCta >= N ? el("span", { class: "badge b-verde", text: "Completo" }) : null)));
+          pagadasCta >= N && !ps[0].cuentas?.premio_saldado ? el("span", { class: "badge b-verde", text: "Completo" }) : null)));
         ps.forEach((p) => filas.push(el("tr", {},
           el("td", { class: "muted", text: `Cuota ${p.cuota} de ${N}` }),
           el("td", { text: mes(p.periodo) }),
@@ -444,12 +446,12 @@
     async function cargar() {
       [partners, pendientes, facturas, cuentas, sinPartner, logs, todosPremios] = await Promise.all([
         traerTodo(() => sb.from("partners").select("*").order("nombre")),
-        traerTodo(() => sb.from("premios").select("*, cuentas(nombre,estado,fecha_alta)").eq("estado", "pendiente").lte("periodo", mesActual()).order("periodo")),
+        traerTodo(() => sb.from("premios").select("*, cuentas(nombre,estado,fecha_alta,premio_saldado)").eq("estado", "pendiente").lte("periodo", mesActual()).order("periodo")),
         traerTodo(() => sb.from("facturas").select("*").order("creado_en", { ascending: false })),
-        traerTodo(() => sb.from("cuentas").select("hubspot_deal_id,partner_id,nombre,estado,fecha_creacion,fecha_alta,pais,codigo,fudo_account_id").order("fecha_creacion", { ascending: false })),
+        traerTodo(() => sb.from("cuentas").select("hubspot_deal_id,partner_id,nombre,estado,fecha_creacion,fecha_alta,pais,codigo,fudo_account_id,premio_saldado,premio_saldado_en,premio_saldado_nota").order("fecha_creacion", { ascending: false })),
         traerTodo(() => sb.from("codigos_sin_partner").select("*").order("cantidad", { ascending: false })),
         sb.from("sync_log").select("*").order("ejecutado_en", { ascending: false }).limit(20).then((r) => r.data || []),
-        traerTodo(() => sb.from("premios").select("partner_id,cuenta_id,cuota,periodo,monto,estado,fecha_pago,cuentas(nombre,estado,fecha_alta)").order("periodo")),
+        traerTodo(() => sb.from("premios").select("partner_id,cuenta_id,cuota,periodo,monto,estado,fecha_pago,cuentas(nombre,estado,fecha_alta,premio_saldado)").order("periodo")),
       ]);
       const ult = await sb.from("pagos_clientes").select("cargado_en", { count: "exact" }).order("cargado_en", { ascending: false }).limit(1);
       pagosInfo = { n: ult.count || 0, ultima: ult.data?.[0]?.cargado_en || null };
@@ -484,7 +486,9 @@
       const N = cuotasDe(p);
       const pagPorCuenta = {};
       pagadas.forEach((x) => { pagPorCuenta[x.cuenta_id] = (pagPorCuenta[x.cuenta_id] || 0) + 1; });
-      const completas = N ? Object.values(pagPorCuenta).filter((n) => n >= N).length : 0;
+      const completasIds = new Set(N ? Object.keys(pagPorCuenta).filter((k) => pagPorCuenta[k] >= N) : []);
+      cs.filter((c) => c.premio_saldado).forEach((c) => completasIds.add(c.hubspot_deal_id));
+      const completas = completasIds.size;
       return { cuentas: cs.length, completas, clientes: cs.filter((c) => c.estado === "cliente").length,
         pagadas, pagado: suma(pagadas), aCobrar, montoACobrar: suma(aCobrar), proximas,
         ultPago: pagadas.map((x) => x.fecha_pago).filter(Boolean).sort().pop() || null, ultFactura };
@@ -587,7 +591,8 @@
             } });
           filas.push(el("tr", {},
             el("td", {}, el("input", { type: "checkbox", id: "chk-" + p.id, "aria-label": "Seleccionar cuota", onchange: (e) => e.target.checked ? sel.add(p.id) : sel.delete(p.id) })),
-            el("td", {}, el("div", { text: p.cuentas?.nombre || p.cuenta_id }), el("div", { class: "sub" }, infoCuenta(p.cuentas))),
+            el("td", {}, el("div", { text: p.cuentas?.nombre || p.cuenta_id }), el("div", { class: "sub" }, infoCuenta(p.cuentas)),
+              el("button", { class: "btn-link", onclick: () => dlgSaldar(p.cuenta_id, p.cuentas?.nombre || p.cuenta_id, true) }, "Ya está pagado completo")),
             el("td", { class: "muted", text: `Cuota ${p.cuota}/${cuotasDe(partners.find((x) => x.id === p.partner_id))}` }),
             el("td", { text: mes(p.periodo) }),
             el("td", { class: "r" }, monto),
@@ -712,6 +717,25 @@
           } }, "Rechazar")]);
     }
 
+    // ---- Premio pagado en su totalidad ----
+    function dlgSaldar(cuentaId, nombre, saldar) {
+      const nota = el("input", { class: "input", id: "nota-saldo", placeholder: "Ej: cliente viejo, pagado antes del portal" });
+      const d = dialogo(saldar ? "Premio pagado en su totalidad" : "Deshacer premio pagado completo",
+        saldar
+          ? [el("p", { text: `“${nombre}” queda con el premio pagado completo: se borran sus cuotas pendientes y el sync no le genera nuevas. Las cuotas ya marcadas como pagadas se mantienen.` }),
+             el("div", { class: "field" }, el("label", { for: "nota-saldo", text: "Nota (opcional, solo la ven los admins)" }), nota)]
+          : el("p", { text: `“${nombre}” vuelve a generar cuotas con el próximo sync, según los pagos cargados.` }),
+        [el("button", { class: "btn", onclick: () => d.close() }, "Cancelar"),
+          el("button", { class: "btn btn-primary", onclick: async () => {
+            const { error } = await sb.rpc("saldar_cuenta", { p_cuenta: cuentaId, p_saldado: saldar, p_nota: nota.value || null });
+            if (error) { console.error(error); return toast("No se pudo guardar"); }
+            d.close(); toast(saldar ? "Marcado como pagado completo ✔" : "Listo, se deshizo");
+            try { await cargar(); } catch (e) { console.error(e); }
+            pintar();
+          } }, saldar ? "Marcar pagado completo" : "Deshacer")]);
+      setTimeout(() => nota.focus(), 0);
+    }
+
     // ---- Partners ----
     function panelPartners() {
       const nCuentas = {}; const nClientes = {};
@@ -808,13 +832,17 @@
         el("td", {}, badgeCuenta(c.estado)),
         el("td", { class: "num", text: fecha(c.fecha_creacion) }),
         el("td", { class: "num", text: fecha(c.fecha_alta) }),
+        el("td", {}, c.premio_saldado
+          ? [badgeSaldado(), el("div", { class: "muted", text: [c.premio_saldado_en ? "Marcado el " + fecha(c.premio_saldado_en) : "", c.premio_saldado_nota || ""].filter(Boolean).join(" · ") }),
+             el("button", { class: "btn-link", onclick: () => dlgSaldar(c.hubspot_deal_id, c.nombre, false) }, "Deshacer")]
+          : el("button", { class: "btn btn-sm", onclick: () => dlgSaldar(c.hubspot_deal_id, c.nombre, true) }, "Marcar pagado completo")),
         el("td", { text: c.pais || "—" })));
       const busq = el("input", { class: "input", type: "search", placeholder: "Buscar cuenta o código…", value: st.busqueda, "aria-label": "Buscar",
         oninput: (e) => { st.busqueda = e.target.value; const pos = e.target.selectionStart; pintar(); const n = contenido.querySelector('input[type="search"]'); n.focus(); n.setSelectionRange(pos, pos); } });
       return el("section", { class: "panel" },
         el("div", { class: "panel-head" }, el("h3", { text: `Cuentas (${fmtNum.format(lista.length)})` }), el("div", { class: "spacer" }),
           selectorPartner(st.filtroPartner, (v) => { st.filtroPartner = v; pintar(); }), busq),
-        tabla([{ t: "Cuenta" }, { t: "Partner" }, { t: "Estado" }, { t: "Creada" }, { t: "Cliente ganado" }, { t: "País" }], filas, "No hay cuentas con ese filtro."),
+        tabla([{ t: "Cuenta" }, { t: "Partner" }, { t: "Estado" }, { t: "Creada" }, { t: "Cliente ganado" }, { t: "Premio" }, { t: "País" }], filas, "No hay cuentas con ese filtro."),
         lista.length > 500 ? el("div", { class: "panel-body muted", text: "Mostrando las primeras 500. Usá el buscador o el filtro de partner." }) : null);
     }
 
