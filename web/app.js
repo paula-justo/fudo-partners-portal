@@ -553,15 +553,23 @@
     function pedirFactura(p) {
       const r = resumenPartner(p);
       if (!r.aCobrar.length) return toast("Este partner no tiene premios a cobrar");
+      const N = cuotasDe(p);
       const porNegocio = new Map();
       r.aCobrar.forEach((x) => {
         const k = x.cuentas?.nombre || x.cuenta_id;
-        const v = porNegocio.get(k) || { cuotas: 0, monto: 0 };
-        v.cuotas += 1; v.monto += +x.monto || 0; porNegocio.set(k, v);
+        const v = porNegocio.get(k) || { cuotas: 0, monto: 0, nums: [], cuenta: x.cuenta_id };
+        v.cuotas += 1; v.monto += +x.monto || 0; v.nums.push(x.cuota); porNegocio.set(k, v);
       });
+      const pagadasDe = (cid) => todosPremios.filter((x) => x.cuenta_id === cid && x.estado === "pagado").length;
       const mesTxt = MESES[new Date().getMonth()].toUpperCase();
       const asunto = `FUDO | Consolidado premios ${mesTxt} | Partner ${p.nombre.toUpperCase()}`;
-      const lineas = [...porNegocio].map(([n, v]) => `• ${n}: ${v.cuotas} ${v.cuotas === 1 ? "mes" : "meses"} — ${plata(v.monto)}`);
+      const lineas = [...porNegocio].map(([n, v]) => {
+        const nums = v.nums.sort((a, b) => a - b);
+        const rango = nums.length === 1 ? `mes ${nums[0]}` : `meses ${nums[0]} a ${nums[nums.length - 1]}`;
+        const restan = Math.max(0, N - pagadasDe(v.cuenta) - v.cuotas);
+        const resto = restan ? `restan ${restan} ${restan === 1 ? "mes" : "meses"} de premio` : "con este pago se completa el premio";
+        return `• ${n}: ${rango} de ${N} — ${plata(v.monto)} (${resto})`;
+      });
       const conPortal = p.activo && p.user_id;
       const cuerpo = [
         `Hola ${p.nombre.split(" ")[0]},`, "",
