@@ -496,7 +496,7 @@
   // ===================================================================
   async function vistaAdmin(session) {
     pantallaCarga();
-    const st = { tab: "consolidado", filtroPartner: "", filtroFactura: "presentada", busqueda: "", abiertos: new Set(), soloConSaldo: true };
+    const st = { tab: "consolidado", filtroPartner: "", filtroFactura: "presentada", busqueda: "", abiertos: new Set(), soloConSaldo: true, excluidas: new Set(), excluInit: new Set() };
     let partners = [], pendientes = [], facturas = [], cuentas = [], sinPartner = [], logs = [], pagosInfo = { n: 0, ultima: null }, todosPremios = [];
 
     async function cargar() {
@@ -550,9 +550,10 @@
         ultPago: pagadas.map((x) => x.fecha_pago).filter(Boolean).sort().pop() || null, ultFactura };
     }
 
-    function pedirFactura(p) {
+    function pedirFactura(p, lista) {
       const r = resumenPartner(p);
-      if (!r.aCobrar.length) return toast("Este partner no tiene premios a cobrar");
+      r.aCobrar = lista || r.aCobrar; r.montoACobrar = r.aCobrar.reduce((a, x) => a + (+x.monto || 0), 0);
+      if (!r.aCobrar.length) return toast("No hay negocios seleccionados para cobrar");
       const N = cuotasDe(p);
       const porNegocio = new Map();
       r.aCobrar.forEach((x) => {
@@ -616,8 +617,17 @@
         const abierto = st.abiertos.has(p.id);
         const toggle = () => { abierto ? st.abiertos.delete(p.id) : st.abiertos.add(p.id); pintar(); };
         const N = cuotasDe(p);
+        // Selección de qué negocios cobrar: los de baja arrancan desmarcados.
+        if (!st.excluInit.has(p.id)) {
+          r.aCobrar.forEach((x) => { if (x.cuentas?.estado === "baja") st.excluidas.add(x.cuenta_id); });
+          st.excluInit.add(p.id);
+        }
+        const elegidas = r.aCobrar.filter((x) => !st.excluidas.has(x.cuenta_id));
+        const montoElegido = elegidas.reduce((a, x) => a + (+x.monto || 0), 0);
+        const hayExcluidas = elegidas.length < r.aCobrar.length;
         const porNegocio = new Map();
-        r.aCobrar.forEach((x) => { const k = x.cuentas?.nombre || x.cuenta_id; const v = porNegocio.get(k) || { n: 0, m: 0 }; v.n++; v.m += +x.monto || 0; porNegocio.set(k, v); });
+        r.aCobrar.forEach((x) => { const k = x.cuenta_id; const v = porNegocio.get(k) || { n: 0, m: 0, nombre: x.cuentas?.nombre || x.cuenta_id, estado: x.cuentas?.estado }; v.n++; v.m += +x.monto || 0; porNegocio.set(k, v); });
+        const alternar = (cid, on) => { on ? st.excluidas.delete(cid) : st.excluidas.add(cid); pintar(); };
         return el("section", { class: "panel pcard" },
           el("div", { class: "pcard-head" },
             el("button", { class: "pcard-toggle", "aria-expanded": String(abierto), onclick: toggle },
@@ -630,16 +640,27 @@
             el("div", { class: "pcard-stats" },
               stat("Cuentas", fmtNum.format(r.cuentas)),
               stat("Completadas", fmtNum.format(r.completas), "verde"),
-              p.genera_premios === false ? stat("Premios", "No cobra") : stat("A cobrar", plata(r.montoACobrar), r.montoACobrar ? "ambar" : ""),
+              p.genera_premios === false ? stat("Premios", "No cobra") : stat(hayExcluidas ? "A cobrar (seleccionado)" : "A cobrar", plata(montoElegido), montoElegido ? "ambar" : ""),
               p.genera_premios === false ? null : stat("Pagado", plata(r.pagado))),
             el("div", { class: "actions" },
-              r.aCobrar.length ? el("button", { class: "btn btn-sm btn-primary", title: "Abre un mail en Gmail para revisar y enviar", onclick: () => pedirFactura(p) }, "Pedir factura") : null,
-              r.aCobrar.length ? el("button", { class: "btn btn-sm", onclick: () => accionesAdmin.pagarCuenta(r.aCobrar) }, "Marcar todo pagado") : null,
+              r.aCobrar.length ? el("button", { class: "btn btn-sm btn-primary", disabled: !elegidas.length || null, title: "Abre un mail en Gmail con los negocios seleccionados, para revisar y enviar", onclick: () => pedirFactura(p, elegidas) }, "Pedir factura") : null,
+              r.aCobrar.length ? el("button", { class: "btn btn-sm", disabled: !elegidas.length || null, onclick: () => accionesAdmin.pagarCuenta(elegidas) }, hayExcluidas ? "Marcar seleccionados pagados" : "Marcar todo pagado") : null,
               el("button", { class: "btn btn-sm", onclick: toggle }, abierto ? "Ocultar negocios" : "Ver negocios"))),
-          abierto && r.aCobrar.length ? el("div", { class: "pendientes-box" },
-            el("div", { class: "pb-tit", text: "Premios pendientes de pago" }),
-            el("div", { class: "pb-grid" }, [...porNegocio].map(([n, v]) => el("div", { class: "pb-item" },
-              el("span", {}, n, el("span", { class: "muted", text: ` (${v.n})` })), el("b", { class: "num", text: plata(v.m) }))))) : null,
+          (abierto || hayExcluidas) && r.aCobrar.length ? el("div", { class: "pendientes-box" },
+            el("div", { class: "pb-tit" }, "Premios pendientes de pago",
+              el("span", { class: "pb-sub", text: " · destildá los que no quieras incluir en el mail ni en el pago" }),
+              el("span", { class: "pb-acc" },
+                el("button", { class: "btn-link", onclick: () => { r.aCobrar.forEach((x) => st.excluidas.delete(x.cuenta_id)); pintar(); } }, "Todos"), " · ",
+                el("button", { class: "btn-link", onclick: () => { r.aCobrar.forEach((x) => { if (x.cuentas?.estado === "baja") st.excluidas.add(x.cuenta_id); }); pintar(); } }, "Sacar bajas"))),
+            el("div", { class: "pb-grid" }, [...porNegocio].map(([cid, v]) => {
+              const on = !st.excluidas.has(cid);
+              return el("label", { class: "pb-item" + (on ? "" : " off") },
+                el("span", {}, el("input", { type: "checkbox", checked: on || null, onchange: (e) => alternar(cid, e.target.checked) }), " ", v.nombre,
+                  el("span", { class: "muted", text: ` (${v.n})` }), v.estado === "baja" ? [" ", el("span", { class: "badge b-gris", text: "Baja" })] : null),
+                el("b", { class: "num", text: plata(v.m) }));
+            })),
+            el("div", { class: "pb-total" }, "Seleccionado: ", el("b", { class: "num", text: plata(montoElegido) }),
+              hayExcluidas ? el("span", { class: "muted", text: ` de ${plata(r.montoACobrar)}` }) : null)) : null,
           abierto ? grillaPremios(cuentas.filter((c) => c.partner_id === p.id), todosPremios.filter((x) => x.partner_id === p.id), N, accionesAdmin) : null,
           abierto ? leyenda() : null);
       };

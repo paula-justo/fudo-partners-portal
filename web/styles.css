@@ -220,3 +220,12 @@ tr.fila-grupo td { background: #FAFBFC; padding: 8px 16px; border-top: 2px solid
 .grupo-toggle { background: none; border: 0; padding: 0; cursor: pointer; font-weight: 600; display: inline-flex; gap: 8px; align-items: center; }
 .grupo-toggle .chev { color: var(--gris); width: 12px; }
 tbody.completos tr td { opacity: .85; }
+.pb-sub { font-weight: 500; color: var(--ambar); opacity: .8; font-size: 12.5px; }
+.pb-acc { float: right; font-weight: 500; font-size: 12.5px; }
+.pb-acc .btn-link { display: inline; font-size: 12.5px; }
+label.pb-item { cursor: pointer; padding: 2px 0; }
+label.pb-item input { vertical-align: -2px; accent-color: var(--ambar); }
+label.pb-item.off { color: var(--gris-claro); }
+label.pb-item.off b { text-decoration: line-through; color: var(--gris-claro); }
+.pb-total { margin-top: 8px; padding-top: 8px; border-top: 1px dashed #EBD9A6; }
+.btn:disabled { opacity: .5; cursor: not-allowed; }
