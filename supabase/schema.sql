@@ -89,6 +89,26 @@ create table if not exists public.facturas (
   nota_admin        text,
   creado_en         timestamptz not null default now()
 );
+alter table public.facturas add column if not exists origen text not null default 'portal';  -- portal | mail
+
+-- Pedidos de factura por mail: los crea el admin con "Pedir factura" y el
+-- script de Gmail (apps-script/revisar_mails.gs) completa envío, respuesta y factura.
+create table if not exists public.pedidos_factura (
+  id              bigint generated always as identity primary key,
+  partner_id      uuid not null references public.partners(id) on delete cascade,
+  creado_en       timestamptz not null default now(),
+  asunto          text not null,
+  monto           numeric,
+  premio_ids      bigint[] not null default '{}',
+  estado          text not null default 'abierto'
+                  check (estado in ('abierto','enviado','respondido','factura','pagado','descartado')),
+  enviado_en      timestamptz,
+  respondido_en   timestamptz,
+  gmail_thread_id text unique,
+  factura_id      bigint references public.facturas(id) on delete set null,
+  revisado_en     timestamptz
+);
+create index if not exists pedidos_partner_idx on public.pedidos_factura(partner_id, creado_en desc);
 create index if not exists facturas_partner_idx on public.facturas(partner_id);
 
 -- Códigos "partner" encontrados en HubSpot que no están asignados a nadie.
@@ -145,11 +165,13 @@ $$;
 create or replace function public.facturas_defaults() returns trigger
 language plpgsql security definer set search_path = public as $$
 begin
-  if not public.es_admin() then
+  -- auth.uid() nulo = proceso del servidor (sync / revisión de mails): se respeta lo que manda.
+  if auth.uid() is not null and not public.es_admin() then
     new.partner_id := public.mi_partner_id();
     new.estado := 'presentada';
     new.comprobante_path := null;
     new.nota_admin := null;
+    new.origen := 'portal';
   end if;
   return new;
 end $$;
@@ -292,6 +314,10 @@ alter table public.premios             enable row level security;
 alter table public.facturas            enable row level security;
 alter table public.codigos_sin_partner enable row level security;
 alter table public.sync_log            enable row level security;
+alter table public.pedidos_factura     enable row level security;
+drop policy if exists pedidos_admin on public.pedidos_factura;
+create policy pedidos_admin on public.pedidos_factura for all to authenticated
+  using (public.es_admin()) with check (public.es_admin());
 
 drop policy if exists admins_select on public.admins;
 create policy admins_select on public.admins for select to authenticated

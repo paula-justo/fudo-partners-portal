@@ -156,3 +156,23 @@ supabase/schema.sql     tablas, seguridad y storage  ← correr una vez
 sync/sync_hubspot.py    sync HubSpot → Supabase + invitaciones
 .github/workflows/      sync cada 2 h + publicación del portal
 ```
+
+## Revisión automática de mails (pedidos de factura)
+
+Cuando tocás **Pedir factura**, el portal registra el pedido. Un script de Google Apps Script que corre con tu Gmail revisa cada hora:
+
+- cuándo mandaste el mail (lo busca en Enviados);
+- si el partner respondió en ese hilo;
+- si en la respuesta vino la factura (PDF o imagen): la sube sola a **Facturas** con la etiqueta "Llegó por mail", para que revises número e importe.
+
+En cada partner del Consolidado se ve el estado: *enviado → respondió → factura recibida*, con link al mail y a la factura, y el botón **Pagar este pedido**.
+
+**Instalación (una vez):**
+
+1. Entrá a [script.google.com](https://script.google.com) con tu cuenta de Fudo → **Nuevo proyecto**. Ponele de nombre "Portal Partners · mails".
+2. Borrá lo que aparece y pegá el contenido de `apps-script/revisar_mails.gs`. Guardá.
+3. Engranaje (**Configuración del proyecto**) → **Propiedades del script** → agregá:
+   - `SUPABASE_URL` = `https://qqiquhavkkylolywmvlu.supabase.co`
+   - `SUPABASE_SERVICE_KEY` = la *secret key* de Supabase (la misma que está en GitHub Secrets).
+4. Volvé al editor, elegí la función **instalar** arriba y tocá **Ejecutar**. Google te pide permisos (Gmail y conexión externa): aceptalos.
+5. Listo: queda programado cada hora. En **Ejecuciones** ves el registro de cada corrida.

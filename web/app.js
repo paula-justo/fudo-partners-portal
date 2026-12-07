@@ -497,10 +497,10 @@
   async function vistaAdmin(session) {
     pantallaCarga();
     const st = { tab: "consolidado", filtroPartner: "", filtroFactura: "presentada", busqueda: "", abiertos: new Set(), soloConSaldo: true, excluidas: new Set(), excluInit: new Set() };
-    let partners = [], pendientes = [], facturas = [], cuentas = [], sinPartner = [], logs = [], pagosInfo = { n: 0, ultima: null }, todosPremios = [];
+    let partners = [], pendientes = [], facturas = [], cuentas = [], sinPartner = [], logs = [], pagosInfo = { n: 0, ultima: null }, todosPremios = [], pedidos = [];
 
     async function cargar() {
-      [partners, pendientes, facturas, cuentas, sinPartner, logs, todosPremios] = await Promise.all([
+      [partners, pendientes, facturas, cuentas, sinPartner, logs, todosPremios, pedidos] = await Promise.all([
         traerTodo(() => sb.from("partners").select("*").order("nombre")),
         traerTodo(() => sb.from("premios").select("*, cuentas(nombre,estado,fecha_alta,premio_saldado)").eq("estado", "pendiente").lte("periodo", mesActual()).order("periodo")),
         traerTodo(() => sb.from("facturas").select("*").order("creado_en", { ascending: false })),
@@ -508,6 +508,7 @@
         traerTodo(() => sb.from("codigos_sin_partner").select("*").order("cantidad", { ascending: false })),
         sb.from("sync_log").select("*").order("ejecutado_en", { ascending: false }).limit(20).then((r) => r.data || []),
         traerTodo(() => sb.from("premios").select("id,partner_id,cuenta_id,cuota,periodo,monto,estado,fecha_pago,comentario,cuentas(nombre,estado,fecha_alta,premio_saldado)").order("periodo")),
+        traerTodo(() => sb.from("pedidos_factura").select("*").order("creado_en", { ascending: false })).catch(() => []),
       ]);
       const ult = await sb.from("pagos_clientes").select("cargado_en", { count: "exact" }).order("cargado_en", { ascending: false }).limit(1);
       pagosInfo = { n: ult.count || 0, ultima: ult.data?.[0]?.cargado_en || null };
@@ -585,6 +586,12 @@
       const url = "https://mail.google.com/mail/?authuser=" + encodeURIComponent(session.user.email) +
         "&view=cm&fs=1&to=" + encodeURIComponent(p.email) + "&su=" + encodeURIComponent(asunto) + "&body=" + encodeURIComponent(cuerpo);
       window.open(url, "_blank", "noopener");
+      // Registro del pedido: el script de Gmail completa cuándo se envió, si respondió y la factura.
+      sb.from("pedidos_factura").insert({ partner_id: p.id, asunto, estado: "abierto", monto: r.montoACobrar, premio_ids: r.aCobrar.map((x) => x.id) })
+        .select().single().then(({ data, error }) => {
+          if (error) { console.error(error); return toast("Se abrió el mail, pero no se pudo registrar el pedido"); }
+          pedidos.unshift(data); pintar();
+        });
     }
 
     async function marcarPagadas(ps) {
@@ -646,6 +653,7 @@
               r.aCobrar.length ? el("button", { class: "btn btn-sm btn-primary", disabled: !elegidas.length || null, title: "Abre un mail en Gmail con los negocios seleccionados, para revisar y enviar", onclick: () => pedirFactura(p, elegidas) }, "Pedir factura") : null,
               r.aCobrar.length ? el("button", { class: "btn btn-sm", disabled: !elegidas.length || null, onclick: () => accionesAdmin.pagarCuenta(elegidas) }, hayExcluidas ? "Marcar seleccionados pagados" : "Marcar todo pagado") : null,
               el("button", { class: "btn btn-sm", onclick: toggle }, abierto ? "Ocultar negocios" : "Ver negocios"))),
+          lineaPedido(p),
           (abierto || hayExcluidas) && r.aCobrar.length ? el("div", { class: "pendientes-box" },
             el("div", { class: "pb-tit" }, "Premios pendientes de pago",
               el("span", { class: "pb-sub", text: " · destildá los que no quieras incluir en el mail ni en el pago" }),
@@ -679,6 +687,44 @@
           el("div", { class: "panel-body", style: "padding-top:0" }, el("p", { class: "help", style: "margin:0",
             text: "Abrí un partner para ver cada negocio con sus pagos. Verde = ya le pagaste al partner; amarillo = el cliente ya pagó ese mes y está a cobrar. “Pedir factura” abre un mail armado en tu Gmail para que lo revises y envíes." }))),
         filas.length ? filas.map(tarjeta) : el("section", { class: "panel" }, el("div", { class: "empty", text: "No hay partners con ese filtro." })));
+    }
+    // ---- Seguimiento del pedido de factura (mail) ----
+    const fechaHora = (d) => d ? new Date(d).toLocaleString("es-AR", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" }) : "";
+    const hace = (d) => { const n = Math.floor((Date.now() - new Date(d)) / 86400000); return n <= 0 ? "hoy" : n === 1 ? "hace 1 día" : `hace ${n} días`; };
+    function lineaPedido(p) {
+      const ps = pedidos.filter((x) => x.partner_id === p.id && x.estado !== "descartado");
+      const u = ps[0];
+      if (!u) return null;
+      const linkMail = u.gmail_thread_id ? el("a", { href: `https://mail.google.com/mail/?authuser=${encodeURIComponent(session.user.email)}#all/${u.gmail_thread_id}`, target: "_blank", rel: "noopener", text: "Ver mail" }) : null;
+      const factura = u.factura_id ? facturas.find((f) => f.id === u.factura_id) : null;
+      const pasos = [];
+      if (u.estado === "abierto") pasos.push(el("span", {}, `Mail armado el ${fechaHora(u.creado_en)} · `, el("b", { text: "todavía no lo veo enviado" })));
+      if (u.enviado_en) pasos.push(el("span", {}, "Pedido enviado el ", el("b", { text: fechaHora(u.enviado_en) })));
+      if (u.estado === "enviado") pasos.push(el("span", { class: "pp-esperando", text: `sin respuesta (${hace(u.enviado_en)})` }));
+      if (u.respondido_en) pasos.push(el("span", {}, "Respondió el ", el("b", { text: fechaHora(u.respondido_en) })));
+      if (u.estado === "respondido") pasos.push(el("span", { class: "pp-esperando", text: "sin factura adjunta" }));
+      if (u.factura_id) pasos.push(el("span", { class: "pp-ok" }, "Factura recibida ✔"));
+      if (u.estado === "pagado") pasos.push(el("span", { class: "pp-ok" }, "Pedido pagado ✔"));
+      const icono = { abierto: "✉️", enviado: "📤", respondido: "💬", factura: "🧾", pagado: "✅" }[u.estado] || "✉️";
+      const pendientesDelPedido = todosPremios.filter((x) => u.premio_ids.includes(x.id) && x.estado === "pendiente");
+      return el("div", { class: "pedido-linea pp-" + u.estado },
+        el("span", { class: "pp-ico", text: icono }),
+        el("span", { class: "pp-pasos" }, pasos.flatMap((x, i) => i ? [el("span", { class: "pp-sep", text: "→" }), x] : [x])),
+        el("span", { class: "pp-acc" },
+          u.monto != null ? el("span", { class: "muted num", text: plata(u.monto) }) : null,
+          linkMail,
+          factura ? el("button", { class: "btn-link", onclick: () => abrirArchivo(factura.archivo_path) }, "Ver factura") : null,
+          u.estado !== "pagado" && pendientesDelPedido.length && (u.factura_id || u.estado === "respondido") ? el("button", { class: "btn btn-sm btn-primary", onclick: async () => {
+            if (!confirm(`¿Marcar como pagados los ${pendientesDelPedido.length} pagos de este pedido (${plata(pendientesDelPedido.reduce((a, x) => a + (+x.monto || 0), 0))})?`)) return;
+            await marcarPagadas(pendientesDelPedido);
+            const { error } = await sb.from("pedidos_factura").update({ estado: "pagado" }).eq("id", u.id);
+            if (!error) { u.estado = "pagado"; pintar(); }
+          } }, "Pagar este pedido") : null,
+          u.estado === "abierto" ? el("button", { class: "btn-link", title: "Si al final no lo mandaste", onclick: async () => {
+            const { error } = await sb.from("pedidos_factura").update({ estado: "descartado" }).eq("id", u.id);
+            if (!error) { u.estado = "descartado"; pintar(); }
+          } }, "Descartar") : null,
+          ps.length > 1 ? el("span", { class: "muted", text: `· ${pl(ps.length, "pedido", "pedidos")} en total` }) : null));
     }
     const stat = (lbl, val, color) => el("div", { class: "stat" }, el("div", { class: "s-lbl", text: lbl }), el("div", { class: "s-val num " + (color || ""), text: val }));
 
@@ -788,7 +834,8 @@
         el("td", { text: nombrePartner(f.partner_id) }),
         el("td", { text: f.numero || "—" }),
         el("td", { class: "r num", text: plata(f.importe) }),
-        el("td", {}, badgeFactura(f.estado), f.nota_admin ? el("div", { class: "muted", text: f.nota_admin }) : null),
+        el("td", {}, badgeFactura(f.estado), f.origen === "mail" ? [" ", el("span", { class: "badge b-azul", title: "La cargó el script al leer la respuesta del partner. Revisá número e importe.", text: "Llegó por mail" })] : null,
+          f.nota_admin ? el("div", { class: "muted", text: f.nota_admin }) : null),
         el("td", {}, el("div", { class: "actions" },
           el("button", { class: "btn btn-sm", onclick: () => abrirArchivo(f.archivo_path) }, "Ver"),
           f.comprobante_path ? el("button", { class: "btn btn-sm", onclick: () => abrirArchivo(f.comprobante_path) }, "Comprobante") : null,

@@ -229,3 +229,11 @@ label.pb-item.off { color: var(--gris-claro); }
 label.pb-item.off b { text-decoration: line-through; color: var(--gris-claro); }
 .pb-total { margin-top: 8px; padding-top: 8px; border-top: 1px dashed #EBD9A6; }
 .btn:disabled { opacity: .5; cursor: not-allowed; }
+.pedido-linea { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center; padding: 9px 16px; border-top: 1px solid var(--linea); background: #FAFBFC; font-size: 13px; }
+.pedido-linea .pp-pasos { display: inline-flex; flex-wrap: wrap; gap: 6px; align-items: center; flex: 1; }
+.pedido-linea .pp-sep { color: var(--gris-claro); }
+.pedido-linea .pp-esperando { color: var(--ambar); font-weight: 600; }
+.pedido-linea .pp-ok { color: var(--verde); font-weight: 600; }
+.pedido-linea .pp-acc { display: inline-flex; gap: 12px; align-items: center; }
+.pedido-linea .pp-acc .btn-link { display: inline; }
+.pp-factura { background: var(--verde-suave); }
