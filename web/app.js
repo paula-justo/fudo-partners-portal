@@ -918,7 +918,16 @@
           el("td", { class: "r num", text: fmtNum.format(nCuentas[p.id] || 0) }),
           el("td", { class: "r num", text: fmtNum.format(nClientes[p.id] || 0) }),
           el("td", {}, el("span", { class: "badge " + c, text: t })),
-          el("td", {}, el("button", { class: "btn btn-sm", onclick: () => dlgPartner(p) }, "Editar")));
+          el("td", {}, el("div", { class: "actions" },
+            el("button", { class: "btn btn-sm" + (p.activo ? "" : " btn-primary"), onclick: async (e) => {
+              const nuevo = !p.activo;
+              if (nuevo && !p.user_id && !confirm(`¿Activar a ${p.nombre}? En el próximo sync le llega el mail de invitación a ${p.email}.`)) return;
+              e.currentTarget.disabled = true;
+              const { error } = await sb.from("partners").update({ activo: nuevo }).eq("id", p.id);
+              if (error) { console.error(error); e.currentTarget.disabled = false; return toast("No se pudo cambiar: " + (error.message || error.code)); }
+              p.activo = nuevo; toast(nuevo ? (p.user_id ? `${p.nombre} activado` : `${p.nombre} activado. La invitación sale en el próximo sync.`) : `${p.nombre} desactivado`); pintar();
+            } }, p.activo ? "Desactivar" : "Activar"),
+            el("button", { class: "btn btn-sm", onclick: () => dlgPartner(p) }, "Editar"))));
       });
       const busq = el("input", { class: "input", type: "search", placeholder: "Buscar partner o código…", value: st.busqueda, "aria-label": "Buscar",
         oninput: (e) => { st.busqueda = e.target.value; const pos = e.target.selectionStart; pintar(); const n = contenido.querySelector('input[type="search"]'); n.focus(); n.setSelectionRange(pos, pos); } });
@@ -973,7 +982,7 @@
         ok.disabled = true;
         const r = esNuevo ? await sb.from("partners").insert(fila).select().single() : await sb.from("partners").update(fila).eq("id", p.id).select().single();
         ok.disabled = false;
-        if (r.error) return msg.replaceChildren(el("div", { class: "msg msg-error", text: r.error.code === "23505" ? "Ya existe un partner con ese email." : "No se pudo guardar." }));
+        if (r.error) { console.error(r.error); return msg.replaceChildren(el("div", { class: "msg msg-error", text: r.error.code === "23505" ? "Ya existe un partner con ese email." : `No se pudo guardar: ${r.error.message || r.error.code || "error desconocido"}. Probá recargar la página.` })); }
         if (esNuevo) partners.push(r.data); else Object.assign(p, r.data);
         partners.sort((a, b) => a.nombre.localeCompare(b.nombre));
         d.close(); toast(esNuevo ? "Partner creado. La invitación sale en el próximo sync." : "Partner actualizado"); pintar();
