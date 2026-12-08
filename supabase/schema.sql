@@ -408,3 +408,39 @@ create policy facturas_files_insert on storage.objects for insert to authenticat
 drop policy if exists facturas_files_admin on storage.objects;
 create policy facturas_files_admin on storage.objects for delete to authenticated
   using (bucket_id = 'facturas' and public.es_admin());
+
+-- ===================== Equipo de Administración (solo lectura) =====================
+create table if not exists public.equipo (
+  email        text primary key,
+  nombre       text not null,
+  rol          text not null default 'finanzas' check (rol in ('finanzas')),
+  activo       boolean not null default false,          -- al activarlo, el sync le manda la invitación
+  user_id      uuid unique references auth.users(id) on delete set null,
+  invitado_en  timestamptz,
+  creado_en    timestamptz not null default now()
+);
+alter table public.equipo enable row level security;
+grant select, insert, update, delete on public.equipo to authenticated;
+grant all on public.equipo to service_role;
+
+create or replace function public.es_staff() returns boolean
+language sql stable security definer set search_path = public as $$
+  select public.es_admin() or exists (select 1 from public.equipo where user_id = auth.uid() and activo);
+$$;
+grant execute on function public.es_staff() to authenticated;
+
+drop policy if exists equipo_admin on public.equipo;
+create policy equipo_admin on public.equipo for all to authenticated
+  using (public.es_admin()) with check (public.es_admin());
+drop policy if exists equipo_staff_select on public.equipo;
+create policy equipo_staff_select on public.equipo for select to authenticated using (public.es_staff());
+
+drop policy if exists partners_staff_select on public.partners;
+create policy partners_staff_select on public.partners for select to authenticated using (public.es_staff());
+drop policy if exists facturas_staff_select on public.facturas;
+create policy facturas_staff_select on public.facturas for select to authenticated using (public.es_staff());
+drop policy if exists pedidos_staff_select on public.pedidos_factura;
+create policy pedidos_staff_select on public.pedidos_factura for select to authenticated using (public.es_staff());
+drop policy if exists facturas_files_staff on storage.objects;
+create policy facturas_files_staff on storage.objects for select to authenticated
+  using (bucket_id = 'facturas' and public.es_staff());

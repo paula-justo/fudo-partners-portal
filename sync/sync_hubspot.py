@@ -429,9 +429,12 @@ class Supabase:
         self._r("POST", f"/rest/v1/{tabla}", json=filas, headers={"Prefer": "return=minimal"})
 
     # --- Auth admin ---
-    def invitar(self, email, redirect_to):
+    def invitar(self, email, redirect_to, data=None):
+        cuerpo = {"email": email}
+        if data:
+            cuerpo["data"] = data
         r = self.s.post(f"{self.url}/auth/v1/invite", params={"redirect_to": redirect_to},
-                        json={"email": email}, timeout=60)
+                        json=cuerpo, timeout=60)
         if r.status_code < 300:
             return r.json()["id"]
         if r.status_code == 422:  # ya existe: lo buscamos
@@ -518,6 +521,23 @@ def invitar_pendientes(sb: Supabase, portal_url: str) -> int:
                       {"user_id": uid, "invitado_en": datetime.now(timezone.utc).isoformat()})
             n += 1
             print(f"  invitado: {p['email']}")
+    # Equipo de Administración (ven solo la sección de facturas)
+    try:
+        equipo = sb.select("equipo", "select=email&user_id=is.null&activo=is.true")
+    except Exception as e:  # tabla todavía no creada
+        print(f"  equipo: {e}")
+        equipo = []
+    for x in equipo:
+        try:
+            uid = sb.invitar(x["email"], portal_url, data={"rol": "finanzas"})
+        except LimiteDeMails:
+            print("  límite de mails alcanzado: el equipo se invita en la próxima corrida")
+            break
+        if uid:
+            sb.update("equipo", f"email=eq.{x['email']}",
+                      {"user_id": uid, "invitado_en": datetime.now(timezone.utc).isoformat()})
+            n += 1
+            print(f"  invitado (equipo): {x['email']}")
     return n
 
 
@@ -599,4 +619,3 @@ def correr():
 if __name__ == "__main__":
     correr()
 
-# sync: 2026-12-07

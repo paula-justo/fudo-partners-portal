@@ -246,3 +246,14 @@ fieldset.fs legend { font-size: 12.5px; font-weight: 600; color: var(--gris); pa
 .transf-linea code { background: var(--gris-badge); padding: 1px 6px; border-radius: 5px; font-size: 12.5px; }
 .transf-linea .btn-link { display: inline; font-size: 12px; }
 .transf-linea.falta { color: var(--ambar); }
+/* ---------- Administración ---------- */
+table.tabla-adm td { vertical-align: top; font-size: 13px; }
+table.tabla-adm .rs { font-weight: 600; }
+table.tabla-adm .small { font-size: 12px; }
+table.tabla-adm .nowrap { white-space: nowrap; }
+table.tabla-adm code { background: var(--gris-badge); padding: 1px 5px; border-radius: 5px; font-size: 12px; }
+table.tabla-adm .btn-link { display: inline; font-size: 12px; }
+table.tabla-adm td.banco { min-width: 230px; }
+tr.fila-falta td { background: #FFFCF3; }
+.falta-txt { color: var(--ambar); font-size: 12.5px; }
+.center-pad { padding: 40px; display: grid; place-items: center; }

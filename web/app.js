@@ -335,14 +335,204 @@
   async function vistaInicio(session) {
     if (!session) return vistaLogin();
     pantallaCarga();
-    const [adm, par] = await Promise.all([
+    const [adm, par, staff] = await Promise.all([
       sb.rpc("es_admin"),
       sb.from("partners").select("*").eq("user_id", session.user.id).maybeSingle(),
+      sb.rpc("es_staff"),
     ]);
     if (adm.data === true) return vistaAdmin(session);
     if (par.data) return vistaPartner(session, par.data);
+    if (staff.data === true) return vistaAdministracion(session);
     tarjetaAuth("Tu usuario no tiene acceso", "Escribinos a " + (CFG.CONTACTO_EMAIL || "tu contacto en Fudo") + " para habilitarlo.",
       el("button", { class: "btn btn-block", onclick: async () => { await sb.auth.signOut(); vistaLogin(); } }, "Salir"));
+  }
+
+  // ===================================================================
+  // Sección ADMINISTRACIÓN (equipo de Finanzas + admin)
+  // ===================================================================
+  function panelAdministracion({ esAdmin, email }) {
+    const caja = el("div", {}, el("div", { class: "center-pad" }, el("div", { class: "spinner" })));
+    const st = { mes: null, filtro: "todas" };
+    let partners = [], pedidos = [], facturas = [], equipo = [];
+    const mesDe = (d) => (d ? String(d).slice(0, 7) + "-01" : null);
+    const MESES_L = ["Enero", "Febrero", "Marzo", "Abril", "Mayo", "Junio", "Julio", "Agosto", "Septiembre", "Octubre", "Noviembre", "Diciembre"];
+    const mesLargo = (d) => { const [y, m] = String(d).split("-"); return `${MESES_L[+m - 1]} ${y}`; };
+    const fh = (d) => (d ? new Date(d).toLocaleDateString("es-AR", { day: "2-digit", month: "2-digit" }) : "");
+
+    async function cargar() {
+      [partners, pedidos, facturas, equipo] = await Promise.all([
+        traerTodo(() => sb.from("partners").select("id,nombre,email,ciudad,fact_razon_social,fact_cuit,fact_condicion_iva,fact_domicilio,pago_titular,pago_banco,pago_cbu,pago_alias,pago_nota").order("nombre")),
+        traerTodo(() => sb.from("pedidos_factura").select("*").neq("estado", "descartado").order("creado_en", { ascending: false })),
+        traerTodo(() => sb.from("facturas").select("*").order("creado_en", { ascending: false })),
+        sb.from("equipo").select("*").order("nombre").then((r) => r.data || []),
+      ]);
+    }
+
+    function filasDelMes() {
+      const P = (id) => partners.find((x) => x.id === id) || { nombre: "—" };
+      const usadas = new Set();
+      const filas = pedidos.filter((x) => mesDe(x.enviado_en || x.creado_en) === st.mes).map((x) => {
+        const f = x.factura_id ? facturas.find((y) => y.id === x.factura_id) : null;
+        if (f) usadas.add(f.id);
+        return { p: P(x.partner_id), pedido: x, factura: f };
+      });
+      // Facturas que llegaron ese mes sin pedido (subidas por el partner en el portal)
+      facturas.filter((f) => !usadas.has(f.id) && mesDe(f.creado_en) === st.mes && !pedidos.some((x) => x.factura_id === f.id))
+        .forEach((f) => filas.push({ p: P(f.partner_id), pedido: null, factura: f }));
+      return filas.map((r) => {
+        const llego = !!r.factura;
+        const pagada = r.factura?.estado === "pagada" || r.pedido?.estado === "pagado";
+        const monto = r.factura?.importe != null ? +r.factura.importe : +(r.pedido?.monto || 0);
+        return { ...r, llego, pagada, monto };
+      }).sort((a, b) => (a.llego - b.llego) || a.p.nombre.localeCompare(b.p.nombre));
+    }
+
+    const copiar = (txt, que) => el("button", { class: "btn-link", onclick: async () => { try { await navigator.clipboard.writeText(txt); toast(que + " copiado"); } catch { toast(txt); } } }, "copiar");
+
+    function datosFact(p) {
+      if (!p.fact_cuit && !p.fact_razon_social) return el("span", { class: "falta-txt", text: "Sin datos de facturación" });
+      return [el("div", { class: "rs", text: p.fact_razon_social || "—" }),
+        el("div", { class: "muted", text: [p.fact_cuit ? "CUIT " + p.fact_cuit : null, p.fact_condicion_iva].filter(Boolean).join(" · ") })];
+    }
+    function datosBanco(p) {
+      if (!p.pago_cbu && !p.pago_alias) return el("span", { class: "falta-txt", text: "Sin datos bancarios" });
+      return [p.pago_titular ? el("div", { class: "rs", text: p.pago_titular }) : null,
+        p.pago_banco ? el("div", { class: "muted", text: p.pago_banco }) : null,
+        p.pago_cbu ? el("div", { class: "nowrap" }, el("code", { text: p.pago_cbu }), " ", copiar(p.pago_cbu, "CBU")) : null,
+        p.pago_alias ? el("div", { class: "nowrap" }, "Alias ", el("code", { text: p.pago_alias }), " ", copiar(p.pago_alias, "Alias")) : null,
+        p.pago_nota ? el("div", { class: "muted small", text: p.pago_nota }) : null];
+    }
+
+    function resumenMail(filas) {
+      const aPagar = filas.filter((r) => r.llego && !r.pagada);
+      const faltan = filas.filter((r) => !r.llego);
+      const total = aPagar.reduce((a, r) => a + r.monto, 0);
+      const bloques = aPagar.map((r) => [
+        `${(r.p.fact_razon_social || r.p.nombre).toUpperCase()} — Partner ${r.p.nombre}`,
+        [r.p.fact_cuit ? "CUIT " + r.p.fact_cuit : null, r.p.fact_condicion_iva].filter(Boolean).join(" · "),
+        `Factura ${r.factura.numero || "s/n"} · emitida ${fecha(r.factura.fecha_emision)} · ${plata(r.monto)}`,
+        r.p.pago_cbu || r.p.pago_alias
+          ? "Datos para el pago: " + [r.p.pago_titular, r.p.pago_banco, r.p.pago_cbu ? "CBU/CVU " + r.p.pago_cbu : null, r.p.pago_alias ? "Alias " + r.p.pago_alias : null].filter(Boolean).join(" · ")
+          : "Datos para el pago: no los tenemos cargados, los pido.",
+      ].filter(Boolean).join("\n"));
+      const url = location.origin + location.pathname;
+      return [
+        "Hola equipo,", "",
+        `Les paso el resumen de facturas de Partners de ${mesLargo(st.mes).toLowerCase()}.`, "",
+        aPagar.length ? "FACTURAS RECIBIDAS PARA PAGAR" : "Todavía no llegó ninguna factura para pagar.", "",
+        bloques.join("\n\n"), "",
+        aPagar.length ? `Total a pagar: ${plata(total)} (${pl(aPagar.length, "factura", "facturas")})` : null, "",
+        faltan.length ? "FACTURAS PENDIENTES DE LLEGAR" : null,
+        ...faltan.map((r) => `• ${r.p.nombre} — ${plata(r.monto)}${r.pedido?.enviado_en ? " (pedida el " + fh(r.pedido.enviado_en) + ")" : ""}`),
+        faltan.length ? "" : null,
+        `Las facturas se pueden ver y descargar en el portal (sección Administración): ${url}`, "",
+        "Gracias!", "Paula",
+      ].filter((x) => x !== null).join("\n").replace(/\n{3,}/g, "\n\n");
+    }
+
+    function enviarResumen(filas) {
+      const para = equipo.map((x) => x.email).join(",");
+      const asunto = `Pago Partners ${mesLargo(st.mes)} — Resumen de facturas`;
+      const cuerpo = resumenMail(filas);
+      const base = `https://mail.google.com/mail/?authuser=${encodeURIComponent(email)}&view=cm&fs=1&to=${encodeURIComponent(para)}&su=${encodeURIComponent(asunto)}`;
+      const url = base + "&body=" + encodeURIComponent(cuerpo);
+      if (url.length > 7500) {
+        navigator.clipboard.writeText(cuerpo).catch(() => {});
+        window.open(base, "_blank", "noopener");
+        toast("El resumen es largo: lo copié, pegalo en el mail con Cmd+V", 6000);
+      } else {
+        window.open(url, "_blank", "noopener");
+      }
+    }
+
+    function descargarCSV(filas) {
+      const q = (v) => `"${String(v ?? "").replace(/"/g, '""')}"`;
+      const head = ["Partner", "Razón social", "CUIT", "Condición IVA", "Monto", "Estado factura", "N° factura", "Emisión", "Pagada", "Titular", "Banco", "CBU/CVU", "Alias"];
+      const lines = filas.map((r) => [r.p.nombre, r.p.fact_razon_social, r.p.fact_cuit, r.p.fact_condicion_iva, Math.round(r.monto),
+        r.llego ? "Llegó" : "Pendiente", r.factura?.numero, r.factura?.fecha_emision, r.pagada ? "Sí" : "No",
+        r.p.pago_titular, r.p.pago_banco, r.p.pago_cbu ? "'" + r.p.pago_cbu : "", r.p.pago_alias].map(q).join(";"));
+      const blob = new Blob(["﻿" + [head.map(q).join(";"), ...lines].join("\n")], { type: "text/csv;charset=utf-8" });
+      const a = el("a", { href: URL.createObjectURL(blob), download: `facturas-partners-${st.mes.slice(0, 7)}.csv` }); a.click();
+    }
+
+    function panelEquipo() {
+      const filas = equipo.map((x) => el("tr", {},
+        el("td", {}, el("div", { text: x.nombre }), el("div", { class: "muted", text: x.email })),
+        el("td", {}, el("span", { class: "badge " + (!x.activo ? "b-gris" : x.user_id ? "b-verde" : "b-ambar"), text: !x.activo ? "Sin acceso" : x.user_id ? "Con acceso" : "Invitación pendiente" })),
+        el("td", {}, el("button", { class: "btn btn-sm" + (x.activo ? "" : " btn-primary"), onclick: async () => {
+          if (!x.activo && !confirm(`¿Darle acceso a ${x.nombre}? En la próxima sincronización le llega un mail para elegir su contraseña.`)) return;
+          const { error } = await sb.from("equipo").update({ activo: !x.activo }).eq("email", x.email);
+          if (error) return toast("No se pudo cambiar: " + error.message);
+          x.activo = !x.activo; toast(x.activo ? `Acceso habilitado para ${x.nombre}` : `Acceso quitado a ${x.nombre}`); pintar();
+        } }, x.activo ? "Quitar acceso" : "Dar acceso"))));
+      return el("section", { class: "panel" },
+        el("div", { class: "panel-head" }, el("h3", { text: "Equipo de Administración" }), el("div", { class: "spacer" }),
+          el("span", { class: "muted", text: "Ven solo esta sección, sin poder modificar nada" })),
+        tabla([{ t: "Persona" }, { t: "Acceso" }, { t: "" }], filas, "Sin personas cargadas."));
+    }
+
+    function pintar() {
+      const meses = [...new Set([mesActual(), ...pedidos.map((x) => mesDe(x.enviado_en || x.creado_en)), ...facturas.map((f) => mesDe(f.creado_en))])].filter(Boolean).sort().reverse();
+      if (!st.mes) st.mes = meses.find((m) => pedidos.some((x) => mesDe(x.enviado_en || x.creado_en) === m)) || meses[0];
+      const todas = filasDelMes();
+      const llegaron = todas.filter((r) => r.llego), faltan = todas.filter((r) => !r.llego), pagadas = todas.filter((r) => r.pagada);
+      const suma = (arr) => arr.reduce((a, r) => a + r.monto, 0);
+      const filas = todas.filter((r) => st.filtro === "todas" || (st.filtro === "faltan" ? !r.llego : st.filtro === "llegaron" ? r.llego && !r.pagada : r.pagada));
+
+      const trs = filas.map((r) => {
+        const f = r.factura, x = r.pedido;
+        const dif = f && x && f.importe != null && x.monto != null && Math.abs(+f.importe - +x.monto) > 1;
+        return el("tr", { class: r.llego ? "" : "fila-falta" },
+          el("td", {}, el("div", { class: "rs", text: r.p.nombre }), el("div", { class: "muted", text: r.p.ciudad || "" })),
+          el("td", {}, datosFact(r.p)),
+          el("td", { class: "r num" }, el("div", { text: plata(r.monto) }), dif ? el("div", { class: "muted small", text: "pedido " + plata(x.monto) }) : null),
+          el("td", {},
+            r.llego
+              ? [el("span", { class: "badge b-verde", text: "Llegó " + fh(f.creado_en) }),
+                 el("div", { class: "muted small", text: [f.numero, f.fecha_emision ? "emitida " + fecha(f.fecha_emision) : null].filter(Boolean).join(" · ") }),
+                 el("button", { class: "btn-link", onclick: () => abrirArchivo(f.archivo_path) }, "Ver factura")]
+              : [el("span", { class: "badge b-ambar", text: "Pendiente" }),
+                 el("div", { class: "muted small", text: x?.enviado_en ? `Pedida el ${fh(x.enviado_en)}${x.estado === "respondido" ? " · respondió sin factura" : ""}` : "Mail todavía no enviado" })]),
+          el("td", {}, r.pagada ? el("span", { class: "badge b-verde", text: "Pagada" }) : r.llego ? el("span", { class: "badge b-azul", text: "A pagar" }) : el("span", { class: "muted", text: "—" }),
+            f?.comprobante_path ? el("button", { class: "btn-link", onclick: () => abrirArchivo(f.comprobante_path) }, "Comprobante") : null),
+          el("td", { class: "banco" }, datosBanco(r.p)));
+      });
+
+      const selMes = el("select", { class: "input", "aria-label": "Mes", onchange: (e) => { st.mes = e.target.value; pintar(); } },
+        meses.map((m) => el("option", { value: m, selected: m === st.mes, text: mesLargo(m) })));
+      const selFil = el("select", { class: "input", "aria-label": "Mostrar", onchange: (e) => { st.filtro = e.target.value; pintar(); } },
+        [["todas", `Todas (${todas.length})`], ["faltan", `Pendientes de llegar (${faltan.length})`], ["llegaron", `Llegaron, a pagar (${llegaron.length - pagadas.filter((r) => r.llego).length})`], ["pagadas", `Pagadas (${pagadas.length})`]]
+          .map(([v, t]) => el("option", { value: v, selected: st.filtro === v, text: t })));
+
+      caja.replaceChildren(
+        el("div", { class: "kpis" },
+          kpi("Facturas esperadas", fmtNum.format(todas.length), plata(suma(todas))),
+          kpi("Llegaron", fmtNum.format(llegaron.length), plata(suma(llegaron))),
+          kpi("Pendientes de llegar", fmtNum.format(faltan.length), plata(suma(faltan))),
+          kpi("Pagadas", fmtNum.format(pagadas.length), plata(suma(pagadas)))),
+        el("section", { class: "panel" },
+          el("div", { class: "panel-head" }, el("h3", { text: "Facturas de Partners" }), selMes, el("div", { class: "spacer" }), selFil,
+            el("button", { class: "btn btn-sm", onclick: () => descargarCSV(filas) }, "Descargar CSV"),
+            esAdmin ? el("button", { class: "btn btn-sm btn-primary", title: "Abre un mail en tu Gmail para que lo revises y envíes", onclick: () => enviarResumen(todas) }, "Enviar resumen a Administración") : null),
+          el("div", { class: "table-wrap" }, el("table", { class: "tabla-adm" },
+            el("thead", {}, el("tr", {}, ["Partner", "Razón social / CUIT", "Monto", "Factura", "Pago", "Datos para transferir"].map((t, i) => el("th", { class: i === 2 ? "r" : "", text: t })))),
+            el("tbody", {}, trs.length ? trs : el("tr", {}, el("td", { colspan: "6", class: "empty", text: "No hay facturas para este filtro." }))))),
+          el("div", { class: "panel-body" }, el("p", { class: "help", style: "margin:0",
+            text: "Cada fila es un pedido de factura que se le mandó al partner ese mes. Cuando el partner responde el mail con la factura, aparece como “Llegó” (se revisa sola cada hora). “Pagada” es cuando se registró el pago en el portal." }))),
+        ...(esAdmin ? [panelEquipo()] : []));
+    }
+
+    cargar().then(pintar).catch((e) => { console.error(e); caja.replaceChildren(el("div", { class: "empty", text: "No se pudieron cargar los datos." })); });
+    return caja;
+  }
+
+  async function vistaAdministracion(session) {
+    app.replaceChildren(
+      topbar("Administración", session.user.email),
+      el("main", { class: "wrap" },
+        el("div", { class: "hello" }, el("h2", { text: "Facturas de Partners" }),
+          el("p", { text: "Qué facturas tienen que llegar este mes, cuáles ya llegaron y a quién hay que pagarle." })),
+        panelAdministracion({ esAdmin: false, email: session.user.email })));
   }
 
   // ===================================================================
@@ -527,8 +717,9 @@
           { id: "partners", t: "Partners", n: partners.length },
           { id: "cuentas", t: "Cuentas", n: cuentas.length },
           { id: "sync", t: "Sync" },
+          { id: "administracion", t: "Administración" },
         ], st.tab, (t) => { st.tab = t; pintar(); }),
-        { consolidado: panelConsolidado, premios: panelPremios, facturas: panelFacturas, partners: panelPartners, cuentas: panelCuentas, sync: panelSync }[st.tab]());
+        { administracion: () => panelAdministracion({ esAdmin: true, email: session.user.email }), consolidado: panelConsolidado, premios: panelPremios, facturas: panelFacturas, partners: panelPartners, cuentas: panelCuentas, sync: panelSync }[st.tab]());
     }
 
     // ---- Consolidado por partner ----

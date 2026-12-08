@@ -176,3 +176,10 @@ En cada partner del Consolidado se ve el estado: *enviado → respondió → fac
    - `SUPABASE_SERVICE_KEY` = la *secret key* de Supabase (la misma que está en GitHub Secrets).
 4. Volvé al editor, elegí la función **instalar** arriba y tocá **Ejecutar**. Google te pide permisos (Gmail y conexión externa): aceptalos.
 5. Listo: queda programado cada hora. En **Ejecuciones** ves el registro de cada corrida.
+
+## Sección Administración (equipo de Finanzas)
+
+Pestaña **Administración** en el panel admin. Muestra, por mes, las facturas que tienen que llegar (un pedido de factura por partner), cuáles llegaron, cuáles se pagaron, y los datos de facturación y bancarios de cada partner. Se puede descargar en CSV.
+
+- **Quién entra:** las personas de la tabla `equipo`. Desde la misma pestaña, el admin les da o quita acceso; al darlo, el próximo sync les manda la invitación para elegir contraseña. Ven solo esta sección y no pueden modificar nada.
+- **Resumen por mail:** el botón **Enviar resumen a Administración** abre un mail armado en Gmail (para revisar antes de enviar) con las facturas recibidas a pagar, sus datos de pago, el total y las facturas que faltan.
