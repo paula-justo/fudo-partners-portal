@@ -27,6 +27,13 @@ create table if not exists public.partners (
   creado_en     timestamptz not null default now()
 );
 
+-- Datos de contacto y facturación (los carga el admin).
+alter table public.partners add column if not exists ciudad             text;
+alter table public.partners add column if not exists fact_razon_social  text;
+alter table public.partners add column if not exists fact_cuit          text;
+alter table public.partners add column if not exists fact_condicion_iva text;   -- Monotributo | Responsable Inscripto | Exento
+alter table public.partners add column if not exists fact_domicilio     text;
+
 -- Tipo de partner: define cuántas cuotas de premio genera cada cliente.
 --   partner = 5 meses · afiliado = 3 meses · seguimiento = 0 (solo se siguen sus cuentas, ej. alianzas)
 alter table public.partners add column if not exists tipo text not null default 'partner';

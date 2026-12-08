@@ -912,9 +912,11 @@
       const filas = partners.filter((p) => !q || norm(p.nombre + " " + p.email + " " + (p.codigos || []).join(" ")).includes(q)).map((p) => {
         const [t, c] = acceso(p);
         return el("tr", {},
-          el("td", {}, el("div", { text: p.nombre }), el("div", { class: "muted", text: `${p.email} · ${TIPO_LBL[p.tipo || "partner"]}` })),
+          el("td", {}, el("div", { text: p.nombre }), el("div", { class: "muted", text: `${p.email} · ${TIPO_LBL[p.tipo || "partner"]}` }),
+            p.fact_cuit ? el("div", { class: "muted fact-line", text: `${p.fact_razon_social || ""} · CUIT ${p.fact_cuit}${p.fact_condicion_iva ? " · " + p.fact_condicion_iva : ""}` })
+              : el("div", { class: "muted fact-line falta", text: "Sin datos de facturación" })),
           el("td", {}, (p.codigos || []).map((k) => el("span", { class: "code-pill", text: k }))),
-          el("td", { text: p.pais || "—" }),
+          el("td", {}, el("div", { text: p.ciudad || "—" }), el("div", { class: "muted", text: p.pais || "" })),
           el("td", { class: "r num", text: fmtNum.format(nCuentas[p.id] || 0) }),
           el("td", { class: "r num", text: fmtNum.format(nClientes[p.id] || 0) }),
           el("td", {}, el("span", { class: "badge " + c, text: t })),
@@ -951,7 +953,7 @@
         el("section", { class: "panel" },
           el("div", { class: "panel-head" }, el("h3", { text: "Partners" }), el("div", { class: "spacer" }), busq,
             el("button", { class: "btn btn-primary btn-sm", onclick: () => dlgPartner(null) }, "+ Nuevo partner")),
-          tabla([{ t: "Partner" }, { t: "Códigos" }, { t: "País" }, { t: "Cuentas", r: true }, { t: "Clientes", r: true }, { t: "Acceso" }, { t: "" }], filas, "Todavía no hay partners cargados."),
+          tabla([{ t: "Partner" }, { t: "Códigos" }, { t: "Ciudad" }, { t: "Cuentas", r: true }, { t: "Clientes", r: true }, { t: "Acceso" }, { t: "" }], filas, "Todavía no hay partners cargados."),
           el("div", { class: "panel-body" }, el("p", { class: "help", style: "margin:0", text: "Al crear un partner, el próximo sync le manda un mail para que elija su contraseña. Los cambios de códigos también se aplican en el próximo sync (cada 2 horas, o corrélo a mano desde GitHub → Actions)." }))),
         el("section", { class: "panel" },
           el("div", { class: "panel-head" }, el("h3", { text: "Códigos “partner” en HubSpot sin asignar" })),
@@ -963,6 +965,11 @@
       const nombre = el("input", { class: "input", id: "pn", value: p.nombre, required: true });
       const email = el("input", { class: "input", id: "pe", type: "email", value: p.email, required: true, disabled: !esNuevo && !!p.user_id });
       const pais = el("select", { class: "input", id: "pp" }, ["Argentina", "Chile", "México", "Colombia", "Uruguay", "Paraguay", "Perú", "Brasil", "España"].map((x) => el("option", { value: x, selected: p.pais === x, text: x })));
+      const ciudad = el("input", { class: "input", id: "pci", value: p.ciudad || "", placeholder: "Ej: Balcarce, Buenos Aires" });
+      const fRs = el("input", { class: "input", id: "pfr", value: p.fact_razon_social || "", placeholder: "Como figura en la factura" });
+      const fCuit = el("input", { class: "input", id: "pfc", value: p.fact_cuit || "", placeholder: "20-12345678-9", inputmode: "numeric" });
+      const fIva = el("select", { class: "input", id: "pfi" }, ["", "Monotributo", "Responsable Inscripto", "Exento"].map((x) => el("option", { value: x, selected: (p.fact_condicion_iva || "") === x, text: x || "—" })));
+      const fDom = el("input", { class: "input", id: "pfd", value: p.fact_domicilio || "", placeholder: "Domicilio fiscal" });
       const cods = el("input", { class: "input", id: "pc", value: (p.codigos || []).join(", "), placeholder: "Ej: PARTNER.GIUPPONE, alejogiuppone" });
       const activo = el("input", { type: "checkbox", id: "pa", checked: p.activo });
       const tipo = el("select", { class: "input", id: "pt" }, Object.entries(TIPO_LBL).map(([v, t]) => el("option", { value: v, selected: (p.tipo || "partner") === v, text: t })));
@@ -971,6 +978,8 @@
         msg.replaceChildren();
         const fila = {
           nombre: nombre.value.trim(), pais: pais.value, activo: activo.checked, tipo: tipo.value,
+          ciudad: ciudad.value.trim() || null, fact_razon_social: fRs.value.trim() || null, fact_cuit: fCuit.value.trim() || null,
+          fact_condicion_iva: fIva.value || null, fact_domicilio: fDom.value.trim() || null,
           codigos: [...new Set(cods.value.split(/[,;]+/).map(limpiarCodigo).filter((c) => claveCodigo(c)))],
         };
         if (esNuevo || !p.user_id) fila.email = email.value.trim().toLowerCase();
@@ -990,10 +999,18 @@
       const d = dialogo(esNuevo ? "Nuevo partner" : "Editar partner", [msg,
         el("div", { class: "field" }, el("label", { for: "pn", text: "Nombre o razón social" }), nombre),
         el("div", { class: "field" }, el("label", { for: "pe", text: "Email (con este entra al portal)" }), email),
-        el("div", { class: "field" }, el("label", { for: "pp", text: "País" }), pais),
+        el("div", { class: "grid2" },
+          el("div", { class: "field" }, el("label", { for: "pp", text: "País" }), pais),
+          el("div", { class: "field" }, el("label", { for: "pci", text: "Ciudad" }), ciudad)),
         el("div", { class: "field" }, el("label", { for: "pc", text: "Códigos promo (separados por coma)" }), cods,
           el("p", { class: "help", text: "Escribilos como están en HubSpot. PARTNER.GIUPPONE, partner-giuppone y FUDO.PARTNER-GIUPPONE cuentan como el mismo código. También se aceptan códigos sin \"partner\" (ej. CASASCHETTINI)." })),
         el("div", { class: "field" }, el("label", { for: "pt", text: "Tipo (define cuántos meses de premio cobra por cliente)" }), tipo),
+        el("fieldset", { class: "fs" }, el("legend", { text: "Datos de facturación" }),
+          el("div", { class: "field" }, el("label", { for: "pfr", text: "Razón social" }), fRs),
+          el("div", { class: "grid2" },
+            el("div", { class: "field" }, el("label", { for: "pfc", text: "CUIT" }), fCuit),
+            el("div", { class: "field" }, el("label", { for: "pfi", text: "Condición frente al IVA" }), fIva)),
+          el("div", { class: "field" }, el("label", { for: "pfd", text: "Domicilio fiscal" }), fDom)),
         el("label", { style: "display:flex;gap:8px;align-items:center" }, activo, "Activo (puede entrar al portal)")],
         [el("button", { class: "btn", onclick: () => d.close() }, "Cancelar"), ok]);
     }
