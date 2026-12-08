@@ -60,7 +60,8 @@ function revisarPedidos() {
       if (hilo) {
         const enviado = new Date(cambios.enviado_en || p.enviado_en);
         const respuestas = hilo.getMessages().filter(function (m) {
-          return m.getDate() > enviado && m.getFrom().toLowerCase().indexOf(yo) < 0 && !m.isDraft();
+          return m.getDate() > enviado && m.getFrom().toLowerCase().indexOf(yo) < 0 && !m.isDraft()
+            && !/mailer-daemon|postmaster/i.test(m.getFrom());   // los rebotes no cuentan como respuesta
         });
         if (respuestas.length) {
           if (!p.respondido_en) cambios.respondido_en = respuestas[0].getDate().toISOString();
