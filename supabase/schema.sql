@@ -33,6 +33,12 @@ alter table public.partners add column if not exists fact_razon_social  text;
 alter table public.partners add column if not exists fact_cuit          text;
 alter table public.partners add column if not exists fact_condicion_iva text;   -- Monotributo | Responsable Inscripto | Exento
 alter table public.partners add column if not exists fact_domicilio     text;
+-- Datos para transferirle el premio.
+alter table public.partners add column if not exists pago_titular text;
+alter table public.partners add column if not exists pago_banco   text;
+alter table public.partners add column if not exists pago_cbu     text;   -- CBU o CVU (22 dígitos)
+alter table public.partners add column if not exists pago_alias   text;
+alter table public.partners add column if not exists pago_nota    text;
 
 -- Tipo de partner: define cuántas cuotas de premio genera cada cliente.
 --   partner = 5 meses · afiliado = 3 meses · seguimiento = 0 (solo se siguen sus cuentas, ej. alianzas)

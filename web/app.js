@@ -654,6 +654,7 @@
               r.aCobrar.length ? el("button", { class: "btn btn-sm", disabled: !elegidas.length || null, onclick: () => accionesAdmin.pagarCuenta(elegidas) }, hayExcluidas ? "Marcar seleccionados pagados" : "Marcar todo pagado") : null,
               el("button", { class: "btn btn-sm", onclick: toggle }, abierto ? "Ocultar negocios" : "Ver negocios"))),
           lineaPedido(p),
+          r.aCobrar.length ? lineaTransferencia(p) : null,
           (abierto || hayExcluidas) && r.aCobrar.length ? el("div", { class: "pendientes-box" },
             el("div", { class: "pb-tit" }, "Premios pendientes de pago",
               el("span", { class: "pb-sub", text: " · destildá los que no quieras incluir en el mail ni en el pago" }),
@@ -725,6 +726,17 @@
             if (!error) { u.estado = "descartado"; pintar(); }
           } }, "Descartar") : null,
           ps.length > 1 ? el("span", { class: "muted", text: `· ${pl(ps.length, "pedido", "pedidos")} en total` }) : null));
+    }
+    function lineaTransferencia(p) {
+      const copiar = (txt, que) => el("button", { class: "btn-link", onclick: async () => { try { await navigator.clipboard.writeText(txt); toast(que + " copiado"); } catch { toast(txt); } } }, "copiar");
+      if (!p.pago_cbu && !p.pago_alias) return el("div", { class: "transf-linea falta" }, "🏦 Sin datos para transferir · ", el("button", { class: "btn-link", onclick: () => dlgPartner(p) }, "cargarlos"));
+      return el("div", { class: "transf-linea" },
+        el("span", { text: "🏦" }),
+        p.pago_titular ? el("span", {}, el("b", { text: p.pago_titular })) : null,
+        p.pago_banco ? el("span", { class: "muted", text: p.pago_banco }) : null,
+        p.pago_cbu ? el("span", {}, "CBU/CVU ", el("code", { text: p.pago_cbu }), " ", copiar(p.pago_cbu, "CBU")) : null,
+        p.pago_alias ? el("span", {}, "Alias ", el("code", { text: p.pago_alias }), " ", copiar(p.pago_alias, "Alias")) : null,
+        p.pago_nota ? el("span", { class: "muted", text: p.pago_nota }) : null);
     }
     const stat = (lbl, val, color) => el("div", { class: "stat" }, el("div", { class: "s-lbl", text: lbl }), el("div", { class: "s-val num " + (color || ""), text: val }));
 
@@ -970,6 +982,11 @@
       const fCuit = el("input", { class: "input", id: "pfc", value: p.fact_cuit || "", placeholder: "20-12345678-9", inputmode: "numeric" });
       const fIva = el("select", { class: "input", id: "pfi" }, ["", "Monotributo", "Responsable Inscripto", "Exento"].map((x) => el("option", { value: x, selected: (p.fact_condicion_iva || "") === x, text: x || "—" })));
       const fDom = el("input", { class: "input", id: "pfd", value: p.fact_domicilio || "", placeholder: "Domicilio fiscal" });
+      const pTit = el("input", { class: "input", id: "ptt", value: p.pago_titular || "", placeholder: "Titular de la cuenta" });
+      const pBan = el("input", { class: "input", id: "ptb", value: p.pago_banco || "", placeholder: "Ej: Santander, Mercado Pago" });
+      const pCbu = el("input", { class: "input", id: "ptc", value: p.pago_cbu || "", placeholder: "22 dígitos", inputmode: "numeric", maxlength: "26" });
+      const pAli = el("input", { class: "input", id: "pta", value: p.pago_alias || "", placeholder: "alias.de.la.cuenta" });
+      const pNot = el("input", { class: "input", id: "ptn", value: p.pago_nota || "", placeholder: "Opcional" });
       const cods = el("input", { class: "input", id: "pc", value: (p.codigos || []).join(", "), placeholder: "Ej: PARTNER.GIUPPONE, alejogiuppone" });
       const activo = el("input", { type: "checkbox", id: "pa", checked: p.activo });
       const tipo = el("select", { class: "input", id: "pt" }, Object.entries(TIPO_LBL).map(([v, t]) => el("option", { value: v, selected: (p.tipo || "partner") === v, text: t })));
@@ -980,10 +997,13 @@
           nombre: nombre.value.trim(), pais: pais.value, activo: activo.checked, tipo: tipo.value,
           ciudad: ciudad.value.trim() || null, fact_razon_social: fRs.value.trim() || null, fact_cuit: fCuit.value.trim() || null,
           fact_condicion_iva: fIva.value || null, fact_domicilio: fDom.value.trim() || null,
+          pago_titular: pTit.value.trim() || null, pago_banco: pBan.value.trim() || null, pago_cbu: pCbu.value.replace(/\D/g, "") || null,
+          pago_alias: pAli.value.trim() || null, pago_nota: pNot.value.trim() || null,
           codigos: [...new Set(cods.value.split(/[,;]+/).map(limpiarCodigo).filter((c) => claveCodigo(c)))],
         };
         if (esNuevo || !p.user_id) fila.email = email.value.trim().toLowerCase();
         if (!fila.nombre || (fila.email !== undefined && !/^\S+@\S+\.\S+$/.test(fila.email))) return msg.replaceChildren(el("div", { class: "msg msg-error", text: "Completá nombre y un email válido." }));
+        if (fila.pago_cbu && fila.pago_cbu.length !== 22) return msg.replaceChildren(el("div", { class: "msg msg-error", text: "El CBU/CVU tiene que tener 22 dígitos." }));
         if (!fila.codigos.length) return msg.replaceChildren(el("div", { class: "msg msg-error", text: "Cargá al menos un código." }));
         const claves = fila.codigos.map(claveCodigo);
         const otro = partners.find((x) => x.id !== p.id && (x.codigos || []).some((k) => claves.includes(claveCodigo(k))));
@@ -1011,6 +1031,14 @@
             el("div", { class: "field" }, el("label", { for: "pfc", text: "CUIT" }), fCuit),
             el("div", { class: "field" }, el("label", { for: "pfi", text: "Condición frente al IVA" }), fIva)),
           el("div", { class: "field" }, el("label", { for: "pfd", text: "Domicilio fiscal" }), fDom)),
+        el("fieldset", { class: "fs" }, el("legend", { text: "Datos para transferir" }),
+          el("div", { class: "grid2" },
+            el("div", { class: "field" }, el("label", { for: "ptt", text: "Titular" }), pTit),
+            el("div", { class: "field" }, el("label", { for: "ptb", text: "Banco / billetera" }), pBan)),
+          el("div", { class: "grid2" },
+            el("div", { class: "field" }, el("label", { for: "ptc", text: "CBU / CVU" }), pCbu),
+            el("div", { class: "field" }, el("label", { for: "pta", text: "Alias" }), pAli)),
+          el("div", { class: "field" }, el("label", { for: "ptn", text: "Nota" }), pNot)),
         el("label", { style: "display:flex;gap:8px;align-items:center" }, activo, "Activo (puede entrar al portal)")],
         [el("button", { class: "btn", onclick: () => d.close() }, "Cancelar"), ok]);
     }
