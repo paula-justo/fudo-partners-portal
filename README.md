@@ -183,7 +183,7 @@ El mismo script de Gmail lee, cada hora, los mails de `notifications@fu.do` con 
 
 1. **Busca la factura** primero por el número imputado (`00003-00000071` = `3-71`, se compara sin ceros ni letras). Si no aparece, por **CUIT** (el de *Partners → datos de facturación* o el leído de sus facturas) y su factura pendiente; si el partner tiene varias pendientes, la que coincide en importe.
 2. **Sube el PDF** como comprobante (`<partner>/comprobantes/orden-de-pago-XXXX.pdf`) y marca **factura, pedido y cuotas como pagados** (función `aplicar_pago_partner` en la base).
-3. **Compara lo pagado con el premio** (las cuotas del pedido; si no hay pedido, el importe de la factura). Si no coincide, la factura queda **"Pagada · diferencia ±$X"** en rojo en el portal y en Administración. Filtro *Facturas → Pagadas con diferencia*.
+3. **Compara lo pagado con el premio** (las cuotas del pedido; si no hay pedido, el importe de la factura). El *Total Pagado* de la orden ya incluye las **retenciones** (líneas "Retención …"): se guardan y muestran aparte ("retenciones $X · transferido $Y") y **no** cuentan como diferencia. Si no coincide, la factura queda **"Pagada · diferencia ±$X"** en rojo en el portal y en Administración. Filtro *Facturas → Pagadas con diferencia*.
 4. **No procesa dos veces**: cada orden queda en la tabla `pagos_partner` con su N° y su mail (los dos únicos), y el hilo se etiqueta *Portal/Pago procesado* en Gmail.
 5. **Si tiene dudas no adivina**: la orden queda en *Facturas → Avisos de pago sin asociar* con el motivo, y la asociás con **Asociar**.
 
