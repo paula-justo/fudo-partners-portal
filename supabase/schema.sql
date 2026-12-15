@@ -444,3 +444,147 @@ create policy pedidos_staff_select on public.pedidos_factura for select to authe
 drop policy if exists facturas_files_staff on storage.objects;
 create policy facturas_files_staff on storage.objects for select to authenticated
   using (bucket_id = 'facturas' and public.es_staff());
+
+-- ===================== Pagos a partners (avisos de pago de Comandarina) =====================
+-- El script de Gmail (apps-script/revisar_mails.gs) lee cada "Aviso de pago N° XXXX" de
+-- notifications@fu.do, guarda la orden de pago acá y, si encuentra la factura, la marca pagada.
+
+-- Datos leídos del PDF de la factura y del pago que la canceló.
+alter table public.facturas add column if not exists cuit            text;     -- CUIT del emisor (leído del PDF)
+alter table public.facturas add column if not exists pago_numero     text;     -- N° de orden de pago (minuta)
+alter table public.facturas add column if not exists pago_fecha      date;
+alter table public.facturas add column if not exists pago_importe    numeric;  -- "Total Pagado" de la orden
+alter table public.facturas add column if not exists pago_esperado   numeric;  -- premio que cubría (cuotas del pedido)
+alter table public.facturas add column if not exists pago_diferencia numeric;  -- pagado − esperado (null si coincide)
+
+create table if not exists public.pagos_partner (
+  id               bigint generated always as identity primary key,
+  gmail_message_id text not null unique,
+  gmail_thread_id  text,
+  minuta           text not null unique,          -- N° de la orden de pago
+  fecha            date,
+  proveedor        text,
+  cuit             text,
+  total_pagado     numeric,
+  comprobante      text,                          -- comprobante imputado, ej. "FA-C 00003-00000071"
+  archivo_path     text,                          -- PDF de la orden en el bucket "facturas"
+  partner_id       uuid references public.partners(id) on delete set null,
+  factura_id       bigint references public.facturas(id) on delete set null,
+  pedido_id        bigint references public.pedidos_factura(id) on delete set null,
+  esperado         numeric,
+  diferencia       numeric,
+  estado           text not null default 'sin_asociar' check (estado in ('asociado','sin_asociar')),
+  motivo           text,                          -- por qué quedó sin asociar
+  creado_en        timestamptz not null default now()
+);
+create index if not exists pagos_partner_factura_idx on public.pagos_partner(factura_id);
+alter table public.pagos_partner enable row level security;
+grant select, insert, update, delete on public.pagos_partner to authenticated;
+grant usage, select on all sequences in schema public to authenticated;
+do $$ begin
+  if exists (select 1 from pg_roles where rolname = 'service_role') then
+    grant all on public.pagos_partner to service_role;
+    grant all on all sequences in schema public to service_role;
+  end if;
+end $$;
+drop policy if exists pagos_partner_admin on public.pagos_partner;
+create policy pagos_partner_admin on public.pagos_partner for all to authenticated
+  using (public.es_admin()) with check (public.es_admin());
+drop policy if exists pagos_partner_staff on public.pagos_partner;
+create policy pagos_partner_staff on public.pagos_partner for select to authenticated using (public.es_staff());
+
+-- El partner tampoco puede cargar datos de pago en su factura.
+create or replace function public.facturas_defaults() returns trigger
+language plpgsql security definer set search_path = public as $$
+begin
+  -- auth.uid() nulo = proceso del servidor (sync / revisión de mails): se respeta lo que manda.
+  if auth.uid() is not null and not public.es_admin() then
+    new.partner_id := public.mi_partner_id();
+    new.estado := 'presentada';
+    new.comprobante_path := null;
+    new.nota_admin := null;
+    new.origen := 'portal';
+    new.pago_numero := null; new.pago_fecha := null; new.pago_importe := null;
+    new.pago_esperado := null; new.pago_diferencia := null;
+  end if;
+  return new;
+end $$;
+
+-- Aplica una orden de pago a una factura: factura pagada (con el PDF como comprobante),
+-- pedido pagado y sus cuotas pagadas. Compara lo pagado con el premio y guarda la diferencia.
+-- La usan el script de Gmail (service_role) y el admin desde el portal (asociar a mano).
+create or replace function public.aplicar_pago_partner(p_pago bigint, p_factura bigint, p_archivo_path text default null)
+returns public.pagos_partner
+language plpgsql security definer set search_path = public as $$
+declare
+  v_pago     public.pagos_partner;
+  v_fact     public.facturas;
+  v_pedido   public.pedidos_factura;
+  v_esperado numeric;
+  v_dif      numeric;
+begin
+  if not (public.es_admin()
+          or coalesce(auth.role(), '') = 'service_role'
+          or coalesce(current_setting('role', true), '') = 'service_role'
+          or session_user = 'postgres') then
+    raise exception 'Solo un admin puede asociar pagos';
+  end if;
+
+  select * into v_pago from public.pagos_partner where id = p_pago for update;
+  if v_pago.id is null then raise exception 'No existe el pago %', p_pago; end if;
+  select * into v_fact from public.facturas where id = p_factura for update;
+  if v_fact.id is null then raise exception 'No existe la factura %', p_factura; end if;
+  if v_fact.estado = 'pagada' and v_fact.pago_numero is not null and v_fact.pago_numero <> v_pago.minuta then
+    raise exception 'La factura ya figura pagada con la orden %', v_fact.pago_numero;
+  end if;
+
+  select * into v_pedido from public.pedidos_factura
+   where factura_id = v_fact.id and estado <> 'descartado' order by creado_en desc limit 1;
+
+  -- Premio esperado: las cuotas del pedido; si no hay pedido, el importe de la factura.
+  if v_pedido.id is not null then
+    select sum(monto) into v_esperado from public.premios where id = any(v_pedido.premio_ids);
+    v_esperado := coalesce(v_esperado, v_pedido.monto);
+  end if;
+  v_esperado := coalesce(v_esperado, v_fact.importe);
+  v_dif := case when v_esperado is null or v_pago.total_pagado is null then null
+                else round(v_pago.total_pagado - v_esperado, 2) end;
+  if v_dif is not null and abs(v_dif) < 1 then v_dif := 0; end if;
+
+  update public.facturas set
+    estado           = 'pagada',
+    comprobante_path = coalesce(p_archivo_path, v_pago.archivo_path, comprobante_path),
+    pago_numero      = v_pago.minuta,
+    pago_fecha       = v_pago.fecha,
+    pago_importe     = v_pago.total_pagado,
+    pago_esperado    = v_esperado,
+    pago_diferencia  = nullif(v_dif, 0),
+    nota_admin       = null
+  where id = v_fact.id;
+
+  if v_pedido.id is not null then
+    update public.pedidos_factura set estado = 'pagado' where id = v_pedido.id;
+    update public.premios set estado = 'pagado', fecha_pago = coalesce(v_pago.fecha, current_date)
+     where id = any(v_pedido.premio_ids) and estado = 'pendiente';
+  end if;
+
+  update public.pagos_partner set
+    factura_id   = v_fact.id,
+    partner_id   = v_fact.partner_id,
+    pedido_id    = v_pedido.id,
+    archivo_path = coalesce(p_archivo_path, archivo_path),
+    esperado     = v_esperado,
+    diferencia   = v_dif,
+    estado       = 'asociado',
+    motivo       = case when v_pedido.id is null then 'Factura sin pedido: las cuotas se marcan a mano' end
+  where id = v_pago.id
+  returning * into v_pago;
+  return v_pago;
+end $$;
+revoke all on function public.aplicar_pago_partner(bigint, bigint, text) from public, anon;
+grant execute on function public.aplicar_pago_partner(bigint, bigint, text) to authenticated;
+do $$ begin
+  if exists (select 1 from pg_roles where rolname = 'service_role') then
+    grant execute on function public.aplicar_pago_partner(bigint, bigint, text) to service_role;
+  end if;
+end $$;
