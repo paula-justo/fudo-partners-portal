@@ -374,7 +374,9 @@ function leerOrdenPago_(t, asunto, nombreMail) {
   return {
     minuta: nro ? nro[1] : null,
     fecha: fechaIso_(t.match(/Fecha:\s*(\d{2})\/(\d{2})\/(\d{4})/)),
-    proveedor: prov ? prov[1].trim() : (nombreMail || null),
+    // El nombre del destinatario del mail es el proveedor limpio; en el PDF convertido
+    // a veces viene pegado a la dirección.
+    proveedor: nombreMail || (prov ? prov[1].trim() : null),
     cuit: cuits.length ? fmtCuit_(cuits[0]) : null,
     total: tot ? monto_(tot[1]) : null,
     comprobante: comp[0] || null,
