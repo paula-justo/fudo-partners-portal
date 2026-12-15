@@ -177,6 +177,21 @@ En cada partner del Consolidado se ve el estado: *enviado → respondió → fac
 4. Volvé al editor, elegí la función **instalar** arriba y tocá **Ejecutar**. Google te pide permisos (Gmail y conexión externa): aceptalos.
 5. Listo: queda programado cada hora. En **Ejecuciones** ves el registro de cada corrida.
 
+## Avisos de pago → comprobante en el portal
+
+El mismo script de Gmail lee, cada hora, los mails de `notifications@fu.do` con asunto **"COMANDARINA S. R. L. – Aviso de pago N° XXXX"** y su adjunto **"Orden de Pago XXXX.pdf"**. Del PDF saca proveedor, CUIT, *Total Pagado*, fecha y comprobante imputado (ej. `FA-C 00003-00000071`), y:
+
+1. **Busca la factura** primero por el número imputado (`00003-00000071` = `3-71`, se compara sin ceros ni letras). Si no aparece, por **CUIT** (el de *Partners → datos de facturación* o el leído de sus facturas) y su factura pendiente; si el partner tiene varias pendientes, la que coincide en importe.
+2. **Sube el PDF** como comprobante (`<partner>/comprobantes/orden-de-pago-XXXX.pdf`) y marca **factura, pedido y cuotas como pagados** (función `aplicar_pago_partner` en la base).
+3. **Compara lo pagado con el premio** (las cuotas del pedido; si no hay pedido, el importe de la factura). Si no coincide, la factura queda **"Pagada · diferencia ±$X"** en rojo en el portal y en Administración. Filtro *Facturas → Pagadas con diferencia*.
+4. **No procesa dos veces**: cada orden queda en la tabla `pagos_partner` con su N° y su mail (los dos únicos), y el hilo se etiqueta *Portal/Pago procesado* en Gmail.
+5. **Si tiene dudas no adivina**: la orden queda en *Facturas → Avisos de pago sin asociar* con el motivo, y la asociás con **Asociar**.
+
+Las facturas que llegan por mail ahora se cargan con **número, CUIT e importe leídos del PDF**. Las que ya estaban cargadas sin número se leen la primera vez que hace falta.
+
+**Puesta en marcha (una vez):** correr `supabase/schema.sql` en Supabase; en el proyecto de Apps Script reemplazar `revisar_mails.gs`, activar el servicio avanzado **Drive API (v3)** (o pegar `appsscript.json` con *Mostrar archivo de manifiesto*) y ejecutar `instalar` para aceptar los permisos nuevos (Drive y Documentos, para leer los PDF).
+Para cargar avisos viejos: `cargarAvisosDesde('AAAA/MM/DD')` (`probarAvisos15Dic` muestra qué haría sin guardar nada).
+
 ## Sección Administración (equipo de Finanzas)
 
 Pestaña **Administración** en el panel admin. Muestra, por mes, las facturas que tienen que llegar (un pedido de factura por partner), cuáles llegaron, cuáles se pagaron, y los datos de facturación y bancarios de cada partner. Se puede descargar en CSV.
