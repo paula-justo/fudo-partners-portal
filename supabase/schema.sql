@@ -456,6 +456,7 @@ alter table public.facturas add column if not exists pago_fecha      date;
 alter table public.facturas add column if not exists pago_importe    numeric;  -- "Total Pagado" de la orden
 alter table public.facturas add column if not exists pago_esperado   numeric;  -- premio que cubría (cuotas del pedido)
 alter table public.facturas add column if not exists pago_diferencia numeric;  -- pagado − esperado (null si coincide)
+alter table public.facturas add column if not exists pago_retenciones numeric; -- retenciones aplicadas (incluidas en lo pagado)
 
 create table if not exists public.pagos_partner (
   id               bigint generated always as identity primary key,
@@ -465,7 +466,7 @@ create table if not exists public.pagos_partner (
   fecha            date,
   proveedor        text,
   cuit             text,
-  total_pagado     numeric,
+  total_pagado     numeric,                       -- "Total Pagado": bruto, incluye las retenciones
   comprobante      text,                          -- comprobante imputado, ej. "FA-C 00003-00000071"
   archivo_path     text,                          -- PDF de la orden en el bucket "facturas"
   partner_id       uuid references public.partners(id) on delete set null,
@@ -477,6 +478,10 @@ create table if not exists public.pagos_partner (
   motivo           text,                          -- por qué quedó sin asociar
   creado_en        timestamptz not null default now()
 );
+-- Retenciones: el "Total Pagado" de la orden es bruto; las líneas "Retención ..." se descuentan
+-- de lo transferido. Se guardan aparte y NO cuentan como diferencia.
+alter table public.pagos_partner add column if not exists total_imputado numeric;
+alter table public.pagos_partner add column if not exists retenciones    numeric;
 create index if not exists pagos_partner_factura_idx on public.pagos_partner(factura_id);
 alter table public.pagos_partner enable row level security;
 grant select, insert, update, delete on public.pagos_partner to authenticated;
@@ -505,13 +510,14 @@ begin
     new.nota_admin := null;
     new.origen := 'portal';
     new.pago_numero := null; new.pago_fecha := null; new.pago_importe := null;
-    new.pago_esperado := null; new.pago_diferencia := null;
+    new.pago_esperado := null; new.pago_diferencia := null; new.pago_retenciones := null;
   end if;
   return new;
 end $$;
 
 -- Aplica una orden de pago a una factura: factura pagada (con el PDF como comprobante),
--- pedido pagado y sus cuotas pagadas. Compara lo pagado con el premio y guarda la diferencia.
+-- pedido pagado y sus cuotas pagadas. Compara lo pagado (bruto, con retenciones incluidas) con el
+-- premio y guarda la diferencia; las retenciones se guardan aparte.
 -- La usan el script de Gmail (service_role) y el admin desde el portal (asociar a mano).
 create or replace function public.aplicar_pago_partner(p_pago bigint, p_factura bigint, p_archivo_path text default null)
 returns public.pagos_partner
@@ -522,6 +528,8 @@ declare
   v_pedido   public.pedidos_factura;
   v_esperado numeric;
   v_dif      numeric;
+  v_bruto    numeric;
+  v_ret      numeric;
 begin
   if not (public.es_admin()
           or coalesce(auth.role(), '') = 'service_role'
@@ -547,8 +555,10 @@ begin
     v_esperado := coalesce(v_esperado, v_pedido.monto);
   end if;
   v_esperado := coalesce(v_esperado, v_fact.importe);
-  v_dif := case when v_esperado is null or v_pago.total_pagado is null then null
-                else round(v_pago.total_pagado - v_esperado, 2) end;
+  v_bruto := v_pago.total_pagado;
+  v_ret := nullif(round(coalesce(v_pago.retenciones, 0), 2), 0);
+  v_dif := case when v_esperado is null or v_bruto is null then null
+                else round(v_bruto - v_esperado, 2) end;
   if v_dif is not null and abs(v_dif) < 1 then v_dif := 0; end if;
 
   update public.facturas set
@@ -559,6 +569,7 @@ begin
     pago_importe     = v_pago.total_pagado,
     pago_esperado    = v_esperado,
     pago_diferencia  = nullif(v_dif, 0),
+    pago_retenciones = v_ret,
     nota_admin       = null
   where id = v_fact.id;
 
