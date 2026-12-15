@@ -110,6 +110,7 @@
     ? el("span", { class: "badge b-rojo", title: `Pagado ${plata(f.pago_importe)} · premio ${plata(f.pago_esperado)}`, text: "Pagada · diferencia " + difTxt(+f.pago_diferencia) })
     : badgeFactura(f.estado);
   const detallePago = (f) => f?.pago_numero ? el("div", { class: "muted small", text: `Orden de pago N° ${f.pago_numero} · ${fecha(f.pago_fecha)} · pagado ${plata(f.pago_importe)}` +
+    (f.pago_retenciones ? ` (retenciones ${plata(f.pago_retenciones)} · transferido ${plata(f.pago_importe - f.pago_retenciones)})` : "") +
     (f.pago_diferencia ? ` · premio ${plata(f.pago_esperado)}` : "") }) : null;
   const btnComprobante = (f, cls = "btn-link") => f?.comprobante_path ? el("button", { class: cls, onclick: () => abrirArchivo(f.comprobante_path) }, "Ver comprobante") : null;
 
@@ -908,6 +909,7 @@
       if (u.estado === "respondido") pasos.push(el("span", { class: "pp-esperando", text: "sin factura adjunta" }));
       if (u.factura_id) pasos.push(el("span", { class: "pp-ok" }, "Factura recibida ✔"));
       if (u.estado === "pagado") pasos.push(el("span", { class: "pp-ok" }, factura?.pago_numero ? `Pagado con la orden N° ${factura.pago_numero} (${fecha(factura.pago_fecha)}) ✔` : "Pedido pagado ✔"));
+      if (factura?.pago_retenciones) pasos.push(el("span", { class: "muted", text: `Retenciones ${plata(factura.pago_retenciones)}` }));
       if (factura?.pago_diferencia) pasos.push(el("span", { class: "badge b-rojo", title: `Pagado ${plata(factura.pago_importe)} · premio ${plata(factura.pago_esperado)}`, text: "Diferencia " + difTxt(+factura.pago_diferencia) }));
       const icono = { abierto: "✉️", enviado: "📤", respondido: "💬", factura: "🧾", pagado: "✅" }[u.estado] || "✉️";
       const pendientesDelPedido = todosPremios.filter((x) => u.premio_ids.includes(x.id) && x.estado === "pendiente");
@@ -1077,7 +1079,8 @@
         el("td", {}, el("div", { text: x.proveedor || "—" }),
           el("div", { class: "muted", text: [x.cuit ? "CUIT " + x.cuit : null, x.partner_id ? "Partner: " + nombrePartner(x.partner_id) : null].filter(Boolean).join(" · ") })),
         el("td", { text: x.comprobante || "—" }),
-        el("td", { class: "r num", text: plata(x.total_pagado) }),
+        el("td", { class: "r num" }, el("div", { text: plata(x.total_pagado) }),
+          x.retenciones ? el("div", { class: "muted small", text: "incluye retenciones " + plata(x.retenciones) }) : null),
         el("td", {}, el("div", { class: "muted small", text: x.motivo || "" })),
         el("td", {}, el("div", { class: "actions" },
           x.archivo_path ? el("button", { class: "btn btn-sm", onclick: () => abrirArchivo(x.archivo_path) }, "Ver comprobante") : null,
@@ -1114,7 +1117,7 @@
       const d = dialogo(`Asociar la orden de pago N° ${x.minuta}`,
         [msg, el("p", { class: "help", text: `${x.proveedor || "—"} · CUIT ${x.cuit || "—"} · pagado ${plata(x.total_pagado)} · imputa ${x.comprobante || "—"}` }),
           el("div", { class: "field" }, el("label", { for: "asoc-f", text: "Factura que paga" }), sel),
-          el("p", { class: "help", text: "La factura queda pagada con este comprobante, y su pedido y cuotas también. Si lo pagado no coincide con el premio, queda marcada la diferencia." })],
+          el("p", { class: "help", text: "La factura queda pagada con este comprobante, y su pedido y cuotas también. Las retenciones no cuentan como diferencia; si lo pagado no coincide con el premio, queda marcada." })],
         [el("button", { class: "btn", onclick: () => d.close() }, "Cancelar"), ok]);
     }
 
