@@ -12,7 +12,8 @@
  *   4. Lee los avisos de pago de Comandarina (notifications@fu.do, "Aviso de pago N° XXXX"),
  *      asocia cada orden de pago a su factura (por número imputado y, si no, por CUIT),
  *      sube el PDF como comprobante y marca factura, pedido y cuotas como pagados.
- *      Si el importe no coincide con el premio, guarda la diferencia.
+ *      Si lo pagado no coincide con el premio, guarda la diferencia. El "Total Pagado" de la
+ *      orden ya incluye las retenciones: se guardan aparte y no cuentan como diferencia.
  *
  * Configuración (una sola vez): ver README, sección "Revisión automática de mails".
  * Propiedades del script: SUPABASE_URL y SUPABASE_SERVICE_KEY.
@@ -208,7 +209,9 @@ function procesarAviso_(cfg, msg, ctx) {
     match = buscarFactura_(cfg, d, ctx);
   }
 
-  const desc = 'OP ' + d.minuta + ' · ' + (d.proveedor || '?') + ' · CUIT ' + (d.cuit || '?') + ' · $' + d.total + ' · ' + (d.comprobante || 'sin comprobante');
+  const ret = d.retenciones || 0;
+  const desc = 'OP ' + d.minuta + ' · ' + (d.proveedor || '?') + ' · CUIT ' + (d.cuit || '?') + ' · $' + d.total +
+    (ret ? ' (incluye retenciones $' + ret + ')' : '') + ' · ' + (d.comprobante || 'sin comprobante');
   if (ctx.seco) {
     Logger.log(desc + ' → ' + (match.factura ? 'factura #' + match.factura.id + ' (' + match.factura.numero + ')' : 'SIN ASOCIAR: ' + match.motivo));
     return match.factura ? 'asociado' : 'sin_asociar';
@@ -229,6 +232,8 @@ function procesarAviso_(cfg, msg, ctx) {
       proveedor: d.proveedor || null,
       cuit: d.cuit || null,
       total_pagado: d.total,
+      total_imputado: d.imputado != null ? d.imputado : null,
+      retenciones: d.retenciones || null,
       comprobante: d.comprobante || null,
       archivo_path: path,
       partner_id: match.partner_id || null,
@@ -245,7 +250,7 @@ function procesarAviso_(cfg, msg, ctx) {
   match.factura.estado = 'pagada';
   match.factura.pago_numero = d.minuta;
   const dif = r && r.diferencia;
-  Logger.log(desc + ' → factura #' + match.factura.id + (dif ? ' · DIFERENCIA $' + dif : ' · coincide'));
+  Logger.log(desc + ' → factura #' + match.factura.id + (dif ? ' · DIFERENCIA $' + dif : ' · coincide') + (r && r.retenciones ? ' · retenciones $' + r.retenciones : ''));
   return 'asociado';
 }
 
@@ -285,7 +290,8 @@ function buscarFactura_(cfg, d, ctx) {
   const pend = ctx.facturas.filter(function (f) { return f.partner_id === ids[0] && f.estado === 'presentada'; });
   let elegida = pend.length === 1 ? pend[0] : null;
   if (!elegida && pend.length > 1) {
-    const igual = pend.filter(function (f) { return f.importe != null && Math.abs(+f.importe - d.total) < 1; });
+    const bruto = d.total;
+    const igual = pend.filter(function (f) { return f.importe != null && Math.abs(+f.importe - bruto) < 1; });
     if (igual.length === 1) elegida = igual[0];
   }
   if (elegida) return { factura: elegida, partner_id: ids[0] };
@@ -368,8 +374,9 @@ function leerOrdenPago_(t, asunto, nombreMail) {
   while ((m = reC.exec(t))) { const c = m[1] + ' ' + m[2] + '-' + m[3]; if (comp.indexOf(c) < 0) comp.push(c); }
   const prov = t.match(/Proveedor:[ \t]*([^\n]*\S)/);
   const nro = t.match(/N[úu]mero:\s*(\d+)/) || String(asunto || '').match(/N\s*[°º.]?\s*(\d+)/);
-  const tot = t.match(new RegExp('Total Pagado[\\s\\S]{0,160}?' + RE_MONTO.source)) ||
-              t.match(new RegExp('Total Imputado[\\s\\S]{0,160}?' + RE_MONTO.source));
+  const pag = t.match(new RegExp('Total Pagado[\\s\\S]{0,160}?' + RE_MONTO.source));
+  const imp = t.match(new RegExp('Total Imputado[\\s\\S]{0,160}?' + RE_MONTO.source));
+  const tot = pag || imp;
   const cuits = cuitsDe_(t);
   return {
     minuta: nro ? nro[1] : null,
@@ -378,13 +385,23 @@ function leerOrdenPago_(t, asunto, nombreMail) {
     // a veces viene pegado a la dirección.
     proveedor: nombreMail || (prov ? prov[1].trim() : null),
     cuit: cuits.length ? fmtCuit_(cuits[0]) : null,
-    total: tot ? monto_(tot[1]) : null,
+    total: tot ? monto_(tot[1]) : null,               // "Total Pagado": bruto, incluye retenciones
+    imputado: imp ? monto_(imp[1]) : null,
+    retenciones: retencionesDe_(t),                   // líneas "Retención ..." (no van al banco)
     comprobante: comp[0] || null,
     comprobantes: comp,
   };
 }
 
 /** Factura electrónica que manda el partner. */
+// Suma las líneas "Retención Ganancias $ 38.656,60" (y similares) de la sección PAGOS.
+function retencionesDe_(t) {
+  const re = /Retenci[oó]n[^\n$]*\$\s*([\d.]+,\d{2})/gi;
+  let m, s = 0;
+  while ((m = re.exec(t))) s += monto_(m[1]) || 0;
+  return Math.round(s * 100) / 100;
+}
+
 function leerFactura_(t) {
   t = String(t || '');
   const n = t.match(/\bPV\s*:?\s*(\d{1,5})\s*Nro\.?\s*:?\s*(\d{1,8})/i) ||
