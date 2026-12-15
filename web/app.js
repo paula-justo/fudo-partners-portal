@@ -104,6 +104,14 @@
 
   const ESTADO_FACTURA = { presentada: ["Presentada", "b-azul"], pagada: ["Pagada", "b-verde"], rechazada: ["Rechazada", "b-rojo"] };
   const badgeFactura = (e) => { const [t, c] = ESTADO_FACTURA[e] || [e, "b-gris"]; return el("span", { class: "badge " + c, text: t }); };
+  // Pago de la factura (orden de pago de Comandarina): la diferencia con el premio se muestra, no se esconde.
+  const difTxt = (n) => (n > 0 ? "+" : "−") + plata(Math.abs(n));
+  const badgePagoFactura = (f) => f.estado === "pagada" && f.pago_diferencia
+    ? el("span", { class: "badge b-rojo", title: `Pagado ${plata(f.pago_importe)} · premio ${plata(f.pago_esperado)}`, text: "Pagada · diferencia " + difTxt(+f.pago_diferencia) })
+    : badgeFactura(f.estado);
+  const detallePago = (f) => f?.pago_numero ? el("div", { class: "muted small", text: `Orden de pago N° ${f.pago_numero} · ${fecha(f.pago_fecha)} · pagado ${plata(f.pago_importe)}` +
+    (f.pago_diferencia ? ` · premio ${plata(f.pago_esperado)}` : "") }) : null;
+  const btnComprobante = (f, cls = "btn-link") => f?.comprobante_path ? el("button", { class: cls, onclick: () => abrirArchivo(f.comprobante_path) }, "Ver comprobante") : null;
 
   async function abrirArchivo(path) {
     const w = window.open("", "_blank");
@@ -490,11 +498,13 @@
             r.llego
               ? [el("span", { class: "badge b-verde", text: "Llegó " + fh(f.creado_en) }),
                  el("div", { class: "muted small", text: [f.numero, f.fecha_emision ? "emitida " + fecha(f.fecha_emision) : null].filter(Boolean).join(" · ") }),
-                 el("button", { class: "btn-link", onclick: () => abrirArchivo(f.archivo_path) }, "Ver factura")]
+                 el("div", { class: "actions" },
+                   el("button", { class: "btn-link", onclick: () => abrirArchivo(f.archivo_path) }, "Ver factura"),
+                   btnComprobante(f))]
               : [el("span", { class: "badge b-ambar", text: "Pendiente" }),
                  el("div", { class: "muted small", text: x?.enviado_en ? `Pedida el ${fh(x.enviado_en)}${x.estado === "respondido" ? " · respondió sin factura" : ""}` : "Mail todavía no enviado" })]),
-          el("td", {}, r.pagada ? el("span", { class: "badge b-verde", text: "Pagada" }) : r.llego ? el("span", { class: "badge b-azul", text: "A pagar" }) : el("span", { class: "muted", text: "—" }),
-            f?.comprobante_path ? el("button", { class: "btn-link", onclick: () => abrirArchivo(f.comprobante_path) }, "Comprobante") : null),
+          el("td", {}, r.pagada ? (f ? badgePagoFactura({ ...f, estado: "pagada" }) : el("span", { class: "badge b-verde", text: "Pagada" })) : r.llego ? el("span", { class: "badge b-azul", text: "A pagar" }) : el("span", { class: "muted", text: "—" }),
+            detallePago(f)),
           el("td", { class: "banco" }, datosBanco(r.p)));
       });
 
@@ -655,10 +665,10 @@
         el("td", { text: f.numero || "—" }),
         el("td", { class: "num", text: fecha(f.fecha_emision) }),
         el("td", { class: "r num", text: plata(f.importe) }),
-        el("td", {}, badgeFactura(f.estado), f.nota_admin ? el("div", { class: "muted", text: f.nota_admin }) : null),
+        el("td", {}, badgePagoFactura(f), detallePago(f), f.nota_admin ? el("div", { class: "muted", text: f.nota_admin }) : null),
         el("td", {}, el("div", { class: "actions" },
           el("button", { class: "btn btn-sm", onclick: () => abrirArchivo(f.archivo_path) }, "Ver factura"),
-          f.comprobante_path ? el("button", { class: "btn btn-sm", onclick: () => abrirArchivo(f.comprobante_path) }, "Comprobante") : null))));
+          btnComprobante(f, "btn btn-sm")))));
 
       return el("div", {},
         el("section", { class: "panel" }, el("div", { class: "panel-head" }, el("h3", { text: "Subir una factura" })), el("div", { class: "panel-body" }, form)),
@@ -687,10 +697,10 @@
   async function vistaAdmin(session) {
     pantallaCarga();
     const st = { tab: "consolidado", filtroPartner: "", filtroFactura: "presentada", busqueda: "", abiertos: new Set(), soloConSaldo: true, excluidas: new Set(), excluInit: new Set() };
-    let partners = [], pendientes = [], facturas = [], cuentas = [], sinPartner = [], logs = [], pagosInfo = { n: 0, ultima: null }, todosPremios = [], pedidos = [];
+    let partners = [], pendientes = [], facturas = [], cuentas = [], sinPartner = [], logs = [], pagosInfo = { n: 0, ultima: null }, todosPremios = [], pedidos = [], pagosPartner = [];
 
     async function cargar() {
-      [partners, pendientes, facturas, cuentas, sinPartner, logs, todosPremios, pedidos] = await Promise.all([
+      [partners, pendientes, facturas, cuentas, sinPartner, logs, todosPremios, pedidos, pagosPartner] = await Promise.all([
         traerTodo(() => sb.from("partners").select("*").order("nombre")),
         traerTodo(() => sb.from("premios").select("*, cuentas(nombre,estado,fecha_alta,premio_saldado)").eq("estado", "pendiente").lte("periodo", mesActual()).order("periodo")),
         traerTodo(() => sb.from("facturas").select("*").order("creado_en", { ascending: false })),
@@ -699,6 +709,7 @@
         sb.from("sync_log").select("*").order("ejecutado_en", { ascending: false }).limit(20).then((r) => r.data || []),
         traerTodo(() => sb.from("premios").select("id,partner_id,cuenta_id,cuota,periodo,monto,estado,fecha_pago,comentario,cuentas(nombre,estado,fecha_alta,premio_saldado)").order("periodo")),
         traerTodo(() => sb.from("pedidos_factura").select("*").order("creado_en", { ascending: false })).catch(() => []),
+        traerTodo(() => sb.from("pagos_partner").select("*").order("creado_en", { ascending: false })).catch(() => []),
       ]);
       const ult = await sb.from("pagos_clientes").select("cargado_en", { count: "exact" }).order("cargado_en", { ascending: false }).limit(1);
       pagosInfo = { n: ult.count || 0, ultima: ult.data?.[0]?.cargado_en || null };
@@ -713,7 +724,7 @@
         tabs([
           { id: "consolidado", t: "Consolidado" },
           { id: "premios", t: "Premios a pagar", n: pendientes.length },
-          { id: "facturas", t: "Facturas", n: facturas.filter((f) => f.estado === "presentada").length },
+          { id: "facturas", t: "Facturas", n: facturas.filter((f) => f.estado === "presentada").length + pagosPartner.filter((x) => x.estado === "sin_asociar").length },
           { id: "partners", t: "Partners", n: partners.length },
           { id: "cuentas", t: "Cuentas", n: cuentas.length },
           { id: "sync", t: "Sync" },
@@ -896,7 +907,8 @@
       if (u.respondido_en) pasos.push(el("span", {}, "Respondió el ", el("b", { text: fechaHora(u.respondido_en) })));
       if (u.estado === "respondido") pasos.push(el("span", { class: "pp-esperando", text: "sin factura adjunta" }));
       if (u.factura_id) pasos.push(el("span", { class: "pp-ok" }, "Factura recibida ✔"));
-      if (u.estado === "pagado") pasos.push(el("span", { class: "pp-ok" }, "Pedido pagado ✔"));
+      if (u.estado === "pagado") pasos.push(el("span", { class: "pp-ok" }, factura?.pago_numero ? `Pagado con la orden N° ${factura.pago_numero} (${fecha(factura.pago_fecha)}) ✔` : "Pedido pagado ✔"));
+      if (factura?.pago_diferencia) pasos.push(el("span", { class: "badge b-rojo", title: `Pagado ${plata(factura.pago_importe)} · premio ${plata(factura.pago_esperado)}`, text: "Diferencia " + difTxt(+factura.pago_diferencia) }));
       const icono = { abierto: "✉️", enviado: "📤", respondido: "💬", factura: "🧾", pagado: "✅" }[u.estado] || "✉️";
       const pendientesDelPedido = todosPremios.filter((x) => u.premio_ids.includes(x.id) && x.estado === "pendiente");
       return el("div", { class: "pedido-linea pp-" + u.estado },
@@ -906,6 +918,7 @@
           u.monto != null ? el("span", { class: "muted num", text: plata(u.monto) }) : null,
           linkMail,
           factura ? el("button", { class: "btn-link", onclick: () => abrirArchivo(factura.archivo_path) }, "Ver factura") : null,
+          btnComprobante(factura),
           u.estado !== "pagado" && pendientesDelPedido.length && (u.factura_id || u.estado === "respondido") ? el("button", { class: "btn btn-sm btn-primary", onclick: async () => {
             if (!confirm(`¿Marcar como pagados los ${pendientesDelPedido.length} pagos de este pedido (${plata(pendientesDelPedido.reduce((a, x) => a + (+x.monto || 0), 0))})?`)) return;
             await marcarPagadas(pendientesDelPedido);
@@ -1031,26 +1044,78 @@
 
     // ---- Facturas ----
     function panelFacturas() {
-      const lista = facturas.filter((f) => (!st.filtroFactura || f.estado === st.filtroFactura) && (!st.filtroPartner || f.partner_id === st.filtroPartner));
+      const lista = facturas.filter((f) => (!st.filtroFactura || (st.filtroFactura === "diferencia" ? f.estado === "pagada" && !!f.pago_diferencia : f.estado === st.filtroFactura)) && (!st.filtroPartner || f.partner_id === st.filtroPartner));
       const filas = lista.map((f) => el("tr", {},
         el("td", { class: "num", text: fecha(f.creado_en) }),
         el("td", { text: nombrePartner(f.partner_id) }),
         el("td", { text: f.numero || "—" }),
         el("td", { class: "r num", text: plata(f.importe) }),
-        el("td", {}, badgeFactura(f.estado), f.origen === "mail" ? [" ", el("span", { class: "badge b-azul", title: "La cargó el script al leer la respuesta del partner. Revisá número e importe.", text: "Llegó por mail" })] : null,
-          f.nota_admin ? el("div", { class: "muted", text: f.nota_admin }) : null),
+        el("td", {}, badgePagoFactura(f), f.origen === "mail" ? [" ", el("span", { class: "badge b-azul", title: "La cargó el script al leer la respuesta del partner. Revisá número e importe.", text: "Llegó por mail" })] : null,
+          detallePago(f), f.nota_admin ? el("div", { class: "muted", text: f.nota_admin }) : null),
         el("td", {}, el("div", { class: "actions" },
-          el("button", { class: "btn btn-sm", onclick: () => abrirArchivo(f.archivo_path) }, "Ver"),
-          f.comprobante_path ? el("button", { class: "btn btn-sm", onclick: () => abrirArchivo(f.comprobante_path) }, "Comprobante") : null,
+          el("button", { class: "btn btn-sm", onclick: () => abrirArchivo(f.archivo_path) }, "Ver factura"),
+          btnComprobante(f, "btn btn-sm"),
           f.estado !== "pagada" ? el("button", { class: "btn btn-sm btn-primary", onclick: () => dlgPagar(f) }, "Marcar pagada") : null,
           f.estado === "presentada" ? el("button", { class: "btn btn-sm", onclick: () => dlgRechazar(f) }, "Rechazar") : null))));
       const selEstado = el("select", { class: "input", "aria-label": "Estado", onchange: (e) => { st.filtroFactura = e.target.value; pintar(); } },
-        [["", "Todos los estados"], ["presentada", "Presentadas"], ["pagada", "Pagadas"], ["rechazada", "Rechazadas"]]
+        [["", "Todos los estados"], ["presentada", "Presentadas"], ["pagada", "Pagadas"], ["diferencia", "Pagadas con diferencia"], ["rechazada", "Rechazadas"]]
           .map(([v, t]) => el("option", { value: v, selected: st.filtroFactura === v, text: t })));
+      return el("div", {}, panelPagosSinAsociar(),
+        el("section", { class: "panel" },
+          el("div", { class: "panel-head" }, el("h3", { text: "Facturas de partners" }), el("div", { class: "spacer" }),
+            selectorPartner(st.filtroPartner, (v) => { st.filtroPartner = v; pintar(); }), selEstado),
+          tabla([{ t: "Subida" }, { t: "Partner" }, { t: "Número" }, { t: "Importe", r: true }, { t: "Estado" }, { t: "" }], filas, "No hay facturas con ese filtro.")));
+    }
+
+    // ---- Avisos de pago (órdenes de pago de Comandarina) que el script no pudo asociar solo ----
+    function panelPagosSinAsociar() {
+      const lista = pagosPartner.filter((x) => x.estado === "sin_asociar");
+      if (!lista.length) return null;
+      const filas = lista.map((x) => el("tr", {},
+        el("td", { class: "num", text: "N° " + x.minuta }),
+        el("td", { class: "num", text: fecha(x.fecha) }),
+        el("td", {}, el("div", { text: x.proveedor || "—" }),
+          el("div", { class: "muted", text: [x.cuit ? "CUIT " + x.cuit : null, x.partner_id ? "Partner: " + nombrePartner(x.partner_id) : null].filter(Boolean).join(" · ") })),
+        el("td", { text: x.comprobante || "—" }),
+        el("td", { class: "r num", text: plata(x.total_pagado) }),
+        el("td", {}, el("div", { class: "muted small", text: x.motivo || "" })),
+        el("td", {}, el("div", { class: "actions" },
+          x.archivo_path ? el("button", { class: "btn btn-sm", onclick: () => abrirArchivo(x.archivo_path) }, "Ver comprobante") : null,
+          el("button", { class: "btn btn-sm btn-primary", onclick: () => dlgAsociarPago(x) }, "Asociar")))));
       return el("section", { class: "panel" },
-        el("div", { class: "panel-head" }, el("h3", { text: "Facturas de partners" }), el("div", { class: "spacer" }),
-          selectorPartner(st.filtroPartner, (v) => { st.filtroPartner = v; pintar(); }), selEstado),
-        tabla([{ t: "Subida" }, { t: "Partner" }, { t: "Número" }, { t: "Importe", r: true }, { t: "Estado" }, { t: "" }], filas, "No hay facturas con ese filtro."));
+        el("div", { class: "panel-head" }, el("h3", { text: `Avisos de pago sin asociar (${lista.length})` }), el("div", { class: "spacer" }),
+          el("span", { class: "muted", text: "Órdenes de pago que no se pudieron vincular solas a una factura" })),
+        tabla([{ t: "Orden" }, { t: "Fecha" }, { t: "Proveedor" }, { t: "Comprobante imputado" }, { t: "Pagado", r: true }, { t: "Motivo" }, { t: "" }], filas, ""));
+    }
+
+    function dlgAsociarPago(x) {
+      const cand = facturas
+        .filter((f) => f.estado !== "rechazada" && !(f.estado === "pagada" && f.pago_numero && f.pago_numero !== x.minuta))
+        .sort((a, b) => ((b.partner_id === x.partner_id) - (a.partner_id === x.partner_id)) || ((b.estado === "presentada") - (a.estado === "presentada")));
+      const sel = el("select", { class: "input", id: "asoc-f" }, el("option", { value: "", text: "Elegí la factura…" }),
+        cand.map((f) => el("option", { value: f.id, text: `${nombrePartner(f.partner_id)} · ${f.numero || "s/n"} · ${plata(f.importe)} · ${(ESTADO_FACTURA[f.estado] || [f.estado])[0]} · subida ${fecha(f.creado_en)}` })));
+      const msg = el("div");
+      const ok = el("button", { class: "btn btn-primary", onclick: async () => {
+        const f = facturas.find((y) => String(y.id) === sel.value);
+        if (!f) return msg.replaceChildren(el("div", { class: "msg msg-error", text: "Elegí una factura." }));
+        ok.disabled = true;
+        let path = x.archivo_path;
+        if (path && !path.startsWith(f.partner_id + "/")) {   // para que el partner pueda ver el comprobante
+          const destino = `${f.partner_id}/comprobantes/orden-de-pago-${x.minuta}.pdf`;
+          const cp = await sb.storage.from("facturas").copy(path, destino);
+          if (cp.error && !/exist/i.test(cp.error.message || "")) { ok.disabled = false; return msg.replaceChildren(el("div", { class: "msg msg-error", text: "No se pudo copiar el comprobante: " + cp.error.message })); }
+          path = destino;
+        }
+        const { data, error } = await sb.rpc("aplicar_pago_partner", { p_pago: x.id, p_factura: f.id, p_archivo_path: path });
+        if (error) { ok.disabled = false; return msg.replaceChildren(el("div", { class: "msg msg-error", text: "No se pudo asociar: " + error.message })); }
+        d.close(); toast(data?.diferencia ? `Asociado. Ojo: diferencia de ${difTxt(+data.diferencia)} con el premio` : "Pago asociado ✔", 5000);
+        await cargar(); pintar();
+      } }, "Asociar y marcar pagada");
+      const d = dialogo(`Asociar la orden de pago N° ${x.minuta}`,
+        [msg, el("p", { class: "help", text: `${x.proveedor || "—"} · CUIT ${x.cuit || "—"} · pagado ${plata(x.total_pagado)} · imputa ${x.comprobante || "—"}` }),
+          el("div", { class: "field" }, el("label", { for: "asoc-f", text: "Factura que paga" }), sel),
+          el("p", { class: "help", text: "La factura queda pagada con este comprobante, y su pedido y cuotas también. Si lo pagado no coincide con el premio, queda marcada la diferencia." })],
+        [el("button", { class: "btn", onclick: () => d.close() }, "Cancelar"), ok]);
     }
 
     function dlgPagar(f) {
