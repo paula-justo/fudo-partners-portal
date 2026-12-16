@@ -487,6 +487,9 @@ alter table public.pagos_partner add constraint pagos_partner_estado_check
 -- de lo transferido. Se guardan aparte y NO cuentan como diferencia.
 alter table public.pagos_partner add column if not exists total_imputado numeric;
 alter table public.pagos_partner add column if not exists retenciones    numeric;
+-- Fuente: 'comandarina' (Aviso de pago, con factura imputada y retenciones) o 'bbva' (PDF del banco,
+-- solo trae lo transferido neto; se usa si el aviso de Comandarina no llega).
+alter table public.pagos_partner add column if not exists fuente text not null default 'comandarina';
 create index if not exists pagos_partner_factura_idx on public.pagos_partner(factura_id);
 alter table public.pagos_partner enable row level security;
 grant select, insert, update, delete on public.pagos_partner to authenticated;
@@ -562,6 +565,13 @@ begin
   v_esperado := coalesce(v_esperado, v_fact.importe);
   v_bruto := v_pago.total_pagado;
   v_ret := nullif(round(coalesce(v_pago.retenciones, 0), 2), 0);
+  -- BBVA informa lo transferido NETO de retenciones, sin detallarlas: si falta hasta un 10% del premio,
+  -- se toma como retenciones (no como diferencia) y el pagado bruto es el premio.
+  if v_pago.fuente = 'bbva' and v_ret is null and v_esperado is not null and v_bruto is not null
+     and v_esperado - v_bruto >= 1 and v_esperado - v_bruto <= v_esperado * 0.10 then
+    v_ret := round(v_esperado - v_bruto, 2);
+    v_bruto := v_bruto + v_ret;
+  end if;
   v_dif := case when v_esperado is null or v_bruto is null then null
                 else round(v_bruto - v_esperado, 2) end;
   if v_dif is not null and abs(v_dif) < 1 then v_dif := 0; end if;
@@ -571,7 +581,7 @@ begin
     comprobante_path = coalesce(p_archivo_path, v_pago.archivo_path, comprobante_path),
     pago_numero      = v_pago.minuta,
     pago_fecha       = v_pago.fecha,
-    pago_importe     = v_pago.total_pagado,
+    pago_importe     = v_bruto,
     pago_esperado    = v_esperado,
     pago_diferencia  = nullif(v_dif, 0),
     pago_retenciones = v_ret,
@@ -591,6 +601,8 @@ begin
     archivo_path = coalesce(p_archivo_path, archivo_path),
     esperado     = v_esperado,
     diferencia   = v_dif,
+    total_pagado = v_bruto,
+    retenciones  = v_ret,
     estado       = 'asociado',
     motivo       = case when v_pedido.id is null then 'Factura sin pedido: las cuotas se marcan a mano' end
   where id = v_pago.id
