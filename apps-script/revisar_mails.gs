@@ -145,6 +145,10 @@ const AVISOS_DIAS = 30;                          // en la corrida horaria mira l
 const ETIQUETA_PAGO = 'Portal/Pago procesado';
 const CUIT_COMANDARINA = '30717739236';
 const MAX_MS = 4.5 * 60 * 1000;                  // Apps Script corta a los 6 minutos
+// Respaldo: BBVA manda el PDF de cada minuta ("1234_0001503.pdf") con lo transferido NETO.
+// Se usa solo si en BBVA_ESPERA_HS no llegó el aviso de Comandarina de esa minuta (que es más completo).
+const BBVA_QUERY = 'from:avisos@bbva.com.ar subject:"Servicio de Pago a Proveedores" has:attachment';
+const BBVA_ESPERA_HS = 48;
 
 /** Corrida horaria (la llama revisarPedidos). */
 function revisarAvisosPago(opciones) {
@@ -154,15 +158,19 @@ function revisarAvisosPago(opciones) {
   const q = AVISOS_QUERY + (opciones.desde ? ' after:' + opciones.desde : ' newer_than:' + AVISOS_DIAS + 'd');
   const hilos = GmailApp.search(q, 0, 100);
   const ctx = { facturas: null, partners: null, completadas: false, seco: !!opciones.seco, inicio: inicio };
-  const res = { nuevos: 0, asociados: 0, sinAsociar: 0, yaProcesados: 0, errores: 0 };
+  const res = { nuevos: 0, asociados: 0, sinAsociar: 0, yaProcesados: 0, bbvaEsperando: 0, errores: 0 };
   let etiqueta = null;
 
-  hilos.forEach(function (hilo) {
+  const bbva = GmailApp.search(BBVA_QUERY + (opciones.desde ? ' after:' + opciones.desde : ' newer_than:' + AVISOS_DIAS + 'd'), 0, 100);
+  // Primero los de Comandarina: si hay de los dos para la misma minuta, gana el más completo.
+  hilos.map(function (h) { return [h, procesarAviso_]; }).concat(bbva.map(function (h) { return [h, procesarAvisoBbva_]; })).forEach(function (par) {
+    const hilo = par[0];
     hilo.getMessages().forEach(function (msg) {
       if (Date.now() - inicio > MAX_MS) return;            // lo que falte, en la próxima corrida
       try {
-        const r = procesarAviso_(cfg, msg, ctx);
+        const r = par[1](cfg, msg, ctx, opciones);
         if (r === 'ya') res.yaProcesados++;
+        else if (r === 'esperando') res.bbvaEsperando++;
         else if (r === 'asociado') { res.nuevos++; res.asociados++; }
         else if (r === 'sin_asociar') { res.nuevos++; res.sinAsociar++; }
         if ((r === 'ya' || r === 'asociado' || r === 'sin_asociar') && !ctx.seco) {
@@ -178,6 +186,10 @@ function revisarAvisosPago(opciones) {
   Logger.log('Avisos de pago' + (ctx.seco ? ' (PRUEBA, no se guardó nada)' : '') + ': ' + JSON.stringify(res));
   return res;
 }
+
+/** Carga ya los PDFs de BBVA de los últimos días, sin esperar el aviso de Comandarina. */
+function cargarBbvaYa() { return revisarAvisosPago({ desde: '2026/12/14', bbvaYa: true }); }
+function probarBbvaYa() { return revisarAvisosPago({ desde: '2026/12/14', bbvaYa: true, seco: true }); }
 
 /** Para cargar avisos viejos. Ej.: cargarAvisos15Dic() o cargarAvisosDesde('2026/12/14'). */
 function cargarAvisosDesde(desde) { return revisarAvisosPago({ desde: desde }); }
@@ -208,9 +220,28 @@ function procesarAviso_(cfg, msg, ctx) {
     d.minuta = mNro[1];
     match = buscarFactura_(cfg, d, ctx);
   }
+  return registrarPago_(cfg, msg, ctx, d, pdf, match, 'comandarina');
+}
 
+/** PDF del banco ("2082_0001503.pdf"): minuta, fecha, destinatario, CUIT y total transferido (neto). */
+function procesarAvisoBbva_(cfg, msg, ctx, opciones) {
+  const pdf = msg.getAttachments({ includeInlineImages: false }).filter(function (a) { return /_0*\d+\.pdf$/i.test(a.getName()); })[0];
+  if (!pdf) return 'ignorado';
+  const minuta = String(+pdf.getName().match(/_0*(\d+)\.pdf$/i)[1]);
+  const msgId = msg.getId();
+  const ya = sb_(cfg, 'get', '/rest/v1/pagos_partner?select=id&or=(gmail_message_id.eq.' + msgId + ',minuta.eq.' + minuta + ')');
+  if (ya.length) return 'ya';
+  if (!(opciones && opciones.bbvaYa) && Date.now() - msg.getDate().getTime() < BBVA_ESPERA_HS * 3600 * 1000) return 'esperando';
+
+  const d = leerOrdenBbva_(textoPdf_(pdf.copyBlob()));
+  d.minuta = minuta;
+  return registrarPago_(cfg, msg, ctx, d, pdf, buscarFactura_(cfg, d, ctx), 'bbva');
+}
+
+function registrarPago_(cfg, msg, ctx, d, pdf, match, fuente) {
+  const msgId = msg.getId();
   const ret = d.retenciones || 0;
-  const desc = 'OP ' + d.minuta + ' · ' + (d.proveedor || '?') + ' · CUIT ' + (d.cuit || '?') + ' · $' + d.total +
+  const desc = (fuente === 'bbva' ? 'BBVA ' : 'OP ') + d.minuta + ' · ' + (d.proveedor || '?') + ' · CUIT ' + (d.cuit || '?') + ' · $' + d.total +
     (ret ? ' (incluye retenciones $' + ret + ')' : '') + ' · ' + (d.comprobante || 'sin comprobante');
   if (ctx.seco) {
     Logger.log(desc + ' → ' + (match.factura ? 'factura #' + match.factura.id + ' (' + match.factura.numero + ')' : 'SIN ASOCIAR: ' + match.motivo));
@@ -234,6 +265,7 @@ function procesarAviso_(cfg, msg, ctx) {
       total_pagado: d.total,
       total_imputado: d.imputado != null ? d.imputado : null,
       retenciones: d.retenciones || null,
+      fuente: fuente,
       comprobante: d.comprobante || null,
       archivo_path: path,
       partner_id: match.partner_id || null,
@@ -291,7 +323,9 @@ function buscarFactura_(cfg, d, ctx) {
   let elegida = pend.length === 1 ? pend[0] : null;
   if (!elegida && pend.length > 1) {
     const bruto = d.total;
-    const igual = pend.filter(function (f) { return f.importe != null && Math.abs(+f.importe - bruto) < 1; });
+    let igual = pend.filter(function (f) { return f.importe != null && Math.abs(+f.importe - bruto) < 1; });
+    // BBVA trae el neto: vale una factura que lo supere en hasta un 10% (retenciones).
+    if (!igual.length && d.neto) igual = pend.filter(function (f) { return f.importe != null && +f.importe - bruto >= 0 && +f.importe - bruto <= +f.importe * 0.10; });
     if (igual.length === 1) elegida = igual[0];
   }
   if (elegida) return { factura: elegida, partner_id: ids[0] };
@@ -390,6 +424,26 @@ function leerOrdenPago_(t, asunto, nombreMail) {
     retenciones: retencionesDe_(t),                   // líneas "Retención ..." (no van al banco)
     comprobante: comp[0] || null,
     comprobantes: comp,
+  };
+}
+
+/** Minuta de BBVA Pago a Proveedores (PDF del banco). TOTAL es lo transferido, neto de retenciones. */
+function leerOrdenBbva_(t) {
+  t = String(t || '').replace(/\r/g, '');
+  const min = t.match(/MINUTA DE PAGO:\s*0*(\d+)\s+FECHA:\s*(\d{2})\/(\d{2})\/(\d{4})/i);
+  // La segunda "RAZON SOCIAL" es el destinatario (la primera es Comandarina).
+  const rs = []; const re = /RAZON SOCIAL:\s*(.+?)\s+CUIT\s*(\d{11})/gi; let m;
+  while ((m = re.exec(t))) if (m[2] !== CUIT_COMANDARINA) rs.push(m);
+  const tot = t.match(new RegExp('TOTAL\\s*\\$?\\s*' + RE_MONTO.source));
+  return {
+    minuta: min ? String(+min[1]) : null,
+    fecha: min ? min[4] + '-' + min[3] + '-' + min[2] : null,
+    proveedor: rs[0] ? rs[0][1].trim() : null,
+    cuit: rs[0] ? fmtCuit_(rs[0][2]) : null,
+    total: tot ? monto_(tot[1]) : null,
+    neto: true,
+    comprobante: null,
+    comprobantes: [],
   };
 }
 
