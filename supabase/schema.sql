@@ -478,6 +478,11 @@ create table if not exists public.pagos_partner (
   motivo           text,                          -- por qué quedó sin asociar
   creado_en        timestamptz not null default now()
 );
+-- 'no_partner': aviso de pago a un proveedor que no es partner (se guarda para no reprocesarlo).
+alter table public.pagos_partner drop constraint if exists pagos_partner_estado_check;
+alter table public.pagos_partner add constraint pagos_partner_estado_check
+  check (estado in ('asociado','sin_asociar','no_partner'));
+
 -- Retenciones: el "Total Pagado" de la orden es bruto; las líneas "Retención ..." se descuentan
 -- de lo transferido. Se guardan aparte y NO cuentan como diferencia.
 alter table public.pagos_partner add column if not exists total_imputado numeric;
